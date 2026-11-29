@@ -20,13 +20,19 @@ app.add_middleware(
 # 💥 FIX: Cloud IPv4 Pooler (DSN Format)
 DB_URL = "host=aws-1-ap-southeast-2.pooler.supabase.com port=5432 dbname=postgres user=postgres.ufyhvefycigthptuaoss password='ja%72mv/y/gF/TY'"
 
-def get_db():
+_tables_ensured = False
+
+def _connect():
     return psycopg2.connect(DB_URL)
 
-# INITIALIZE CLOUD DB (Multi-Tenant)
-conn = get_db()
-cursor = conn.cursor()
-cursor.execute('''
+def ensure_tables():
+    global _tables_ensured
+    if _tables_ensured:
+        return
+    db = _connect()
+    try:
+        cursor = db.cursor()
+        cursor.execute('''
     CREATE TABLE IF NOT EXISTS transactions (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
@@ -40,7 +46,7 @@ cursor.execute('''
         is_settled BOOLEAN DEFAULT false
     )
 ''')
-cursor.execute('''
+        cursor.execute('''
     CREATE TABLE IF NOT EXISTS settings (
         user_id TEXT PRIMARY KEY,
         total_limit INTEGER,
@@ -49,8 +55,14 @@ cursor.execute('''
         maint_limit INTEGER
     )
 ''')
-conn.commit()
-conn.close()
+        db.commit()
+    finally:
+        db.close()
+    _tables_ensured = True
+
+def get_db():
+    ensure_tables()
+    return _connect()
 
 class TransactionInput(BaseModel):
     text: str
