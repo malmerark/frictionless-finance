@@ -9,7 +9,21 @@ export default function Home() {
   // THE FIX: Dynamic floating URL that checks Vercel first, then falls back to localhost
   const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-  const [transactions, setTransactions] = useState<any[]>([]);
+  const CACHE_KEY = "ff-cache-v1";
+  const loadCache = () => {
+    try {
+      const raw = localStorage.getItem(CACHE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  };
+  const saveCache = (data: any) => {
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ...data, savedAt: Date.now() })); } catch {}
+  };
+  const [transactions, setTransactions] = useState<any[]>(() => loadCache()?.transactions || []);
+  const [isOffline, setIsOffline] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => loadCache()?.savedAt || null);
+  const [saveError, setSaveError] = useState("");
+  const retryTimer = useRef<number | null>(null);
   const [inputText, setInputText] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -17,15 +31,15 @@ export default function Home() {
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [budgetCaps, setBudgetCaps] = useState<{ total_limit: number; food_limit: number; fuel_limit: number; maint_limit: number; default_currency: string; manual_fx_rate: number | null }>({ total_limit: 2500000, food_limit: 1920000, fuel_limit: 168000, maint_limit: 412000, default_currency: "IDR", manual_fx_rate: null });
-  const [categories, setCategories] = useState<any[]>([]);
+  const [budgetCaps, setBudgetCaps] = useState<{ total_limit: number; food_limit: number; fuel_limit: number; maint_limit: number; default_currency: string; manual_fx_rate: number | null }>(() => loadCache()?.budgetCaps || { total_limit: 2500000, food_limit: 1920000, fuel_limit: 168000, maint_limit: 412000, default_currency: "IDR", manual_fx_rate: null });
+  const [categories, setCategories] = useState<any[]>(() => loadCache()?.categories || []);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [tempCaps, setTempCaps] = useState(budgetCaps);
   const [tempCategories, setTempCategories] = useState<any[]>([]);
   const [categoriesToDelete, setCategoriesToDelete] = useState<string[]>([]);
   const [pendingDelete, setPendingDelete] = useState<any | null>(null);
   const [activeTab, setActiveTab] = useState<string>("All");
-  const [fxRate, setFxRate] = useState<{ rates: { IDR: number }; date: string; source: string } | null>(null);
+  const [fxRate, setFxRate] = useState<{ rates: { IDR: number }; date: string; source: string } | null>(() => loadCache()?.fxRate || null);
   const [tempManualRate, setTempManualRate] = useState("");
 
   const secureHeaders = {
@@ -42,22 +56,33 @@ export default function Home() {
         fetch(`${API_URL}/api/categories`, { headers: secureHeaders }),
         fetch(`${API_URL}/api/fx-rates`, { headers: secureHeaders })
       ]);
-      if (txRes.ok) setTransactions(await txRes.json());
-      if (setRes.ok) {
-        const settings = await setRes.json();
-        setBudgetCaps(settings);
-        setTempCaps(settings);
+      const prev = loadCache() || {};
+      const next: any = { ...prev };
+      if (txRes.ok) { const tx = await txRes.json(); setTransactions(tx); next.transactions = tx; }
+      if (setRes.ok) { const settings = await setRes.json(); setBudgetCaps(settings); setTempCaps(settings); next.budgetCaps = settings; }
+      if (catRes.ok) { const cats = await catRes.json(); setCategories(cats); setTempCategories(cats); next.categories = cats; }
+      if (fxRes.ok) { const fx = await fxRes.json(); setFxRate(fx); next.fxRate = fx; }
+      if (txRes.ok) {
+        saveCache(next);
+        setLastSyncedAt(Date.now());
+        setIsOffline(false);
+        setSaveError("");
+        if (retryTimer.current) { window.clearTimeout(retryTimer.current); retryTimer.current = null; }
+      } else {
+        throw new Error("Transactions request failed: " + txRes.status);
       }
-      if (catRes.ok) {
-        const cats = await catRes.json();
-        setCategories(cats);
-        setTempCategories(cats);
+    } catch (error: any) {
+      console.error("Network Failed: " + error.message);
+      setIsOffline(true);
+      if (!retryTimer.current) {
+        retryTimer.current = window.setTimeout(() => { retryTimer.current = null; fetchData(); }, 30000);
       }
-      if (fxRes.ok) setFxRate(await fxRes.json());
-    } catch (error: any) { console.error("Network Failed: " + error.message); }
+    }
   };
 
   useEffect(() => { if (user) fetchData(); }, [user]);
+
+  useEffect(() => () => { if (retryTimer.current) window.clearTimeout(retryTimer.current); }, []);
 
   const handleSaveSettings = async () => {
     try {
@@ -82,7 +107,7 @@ export default function Home() {
       setBudgetCaps({ ...tempCaps, manual_fx_rate: tempManualRate.trim() === "" ? null : Number(tempManualRate) });
       setIsSettingsOpen(false);
       fetchData();
-    } catch (e: any) { console.error("Settings Save Failed: " + e.message); }
+    } catch (e: any) { console.error("Settings Save Failed: " + e.message); setSaveError("Couldn't save settings — check your connection and try again."); }
   };
 
   const handleAddCategory = () => {
@@ -107,9 +132,10 @@ export default function Home() {
         });
       }
       setInputText("");
+      setSaveError("");
       if (window.matchMedia("(pointer: fine)").matches) inputRef.current?.focus();
       fetchData();
-    } catch (e: any) { console.error("Save Failed: " + e.message); }
+    } catch (e: any) { console.error("Save Failed: " + e.message); setSaveError("Couldn't save — check your connection and try again."); }
   };
 
   const handleDelete = async (id: string) => {
@@ -118,7 +144,7 @@ export default function Home() {
         method: "DELETE", headers: secureHeaders 
       });
       fetchData();
-    } catch (e: any) { console.error("Delete Failed: " + e.message); }
+    } catch (e: any) { console.error("Delete Failed: " + e.message); setSaveError("Couldn't delete — check your connection and try again."); }
   };
 
   const handleSettle = async (id: string) => {
@@ -127,7 +153,7 @@ export default function Home() {
         method: "PUT", headers: secureHeaders 
       });
       fetchData();
-    } catch (e: any) { console.error("Settle Failed: " + e.message); }
+    } catch (e: any) { console.error("Settle Failed: " + e.message); setSaveError("Couldn't update — check your connection and try again."); }
   };
 
   const handleEditClick = (t: any) => {
@@ -413,6 +439,11 @@ export default function Home() {
 
       <main className="flex-1 overflow-y-auto p-4 pb-12 relative">
         <div className="max-w-xl mx-auto space-y-6 pt-6">
+          {isOffline && (
+            <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 text-xs text-amber-300 font-medium">
+              You're offline — showing data from {lastSyncedAt ? new Date(lastSyncedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "before"} · retrying automatically
+            </div>
+          )}
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 -ml-2 rounded-lg text-gray-400 hover:text-white hover:bg-white/5 transition-all focus:outline-none active:scale-95"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg></button>
@@ -468,6 +499,8 @@ export default function Home() {
               {editingId ? 'Save' : 'Add'}
             </button>
           </div>
+
+          {saveError && <p className="text-xs text-red-400 font-medium px-1">{saveError}</p>}
 
           <div className="relative shadow-lg rounded-xl">
             <input type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="🔍 Quick search ledger..." className="w-full bg-[#161616] border border-white/5 rounded-xl px-4 py-3 text-xs text-gray-300 placeholder-gray-600 focus:outline-none focus:border-white/20 transition-all" />
