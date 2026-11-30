@@ -6,6 +6,7 @@ from datetime import datetime
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from typing import Optional
 
 app = FastAPI()
 
@@ -55,6 +56,19 @@ def ensure_tables():
         maint_limit INTEGER
     )
 ''')
+        cursor.execute('''
+    CREATE TABLE IF NOT EXISTS categories (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        icon TEXT,
+        keywords TEXT,
+        budget_limit INTEGER DEFAULT 0,
+        is_default BOOLEAN DEFAULT false,
+        sort_order INTEGER DEFAULT 0,
+        created_at TEXT
+    )
+''')
         db.commit()
     finally:
         db.close()
@@ -64,14 +78,75 @@ def get_db():
     ensure_tables()
     return _connect()
 
+DEFAULT_CATEGORIES = [
+    ("Food", "🍔", "soto,ayam,makan,cafe,nasi,nasgor,minum", 1920000, False),
+    ("Fuel", "🏍️", "fuel,bensin,pertamax,parkir,gojek", 168000, False),
+    ("Dorm", "🏠", "dorm,kos,rusunawa,listrik,laundry", 0, False),
+    ("Maintenance", "⚙️", "", 412000, True),
+]
+
+def category_label(cat):
+    return f"{cat['name']} {cat['icon']}".strip() if cat.get("icon") else cat["name"]
+
+def ensure_categories(db, user_id):
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT id FROM categories WHERE user_id = %s LIMIT 1", (user_id,))
+    if cursor.fetchone():
+        return
+    cursor.execute("SELECT food_limit, fuel_limit, maint_limit FROM settings WHERE user_id = %s", (user_id,))
+    row = cursor.fetchone()
+    limits = {"Food": 1920000, "Fuel": 168000, "Dorm": 0, "Maintenance": 412000}
+    if row:
+        limits = {"Food": row["food_limit"] or 0, "Fuel": row["fuel_limit"] or 0, "Dorm": 0, "Maintenance": row["maint_limit"] or 0}
+    for i, (name, icon, keywords, default_limit, is_default) in enumerate(DEFAULT_CATEGORIES):
+        cursor.execute(
+            "INSERT INTO categories (id, user_id, name, icon, keywords, budget_limit, is_default, sort_order, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (str(uuid.uuid4()), user_id, name, icon, keywords, limits[name], is_default, i, datetime.now().isoformat()),
+        )
+    db.commit()
+
+def get_categories(db, user_id):
+    ensure_categories(db, user_id)
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT * FROM categories WHERE user_id = %s ORDER BY sort_order ASC, created_at ASC", (user_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    for r in rows:
+        r["label"] = category_label(r)
+    return rows
+
+def categorize(text, desc, categories):
+    for cat in categories:
+        if f"#{cat['name'].lower()}" in text:
+            return cat["label"]
+        keywords = [k.strip() for k in (cat["keywords"] or "").split(",") if k.strip()]
+        if keywords and any(w in desc for w in keywords):
+            return cat["label"]
+    for cat in categories:
+        if cat["is_default"]:
+            return cat["label"]
+    return "Maintenance ⚙️"
+
+
 class TransactionInput(BaseModel):
     text: str
 
 class SettingsInput(BaseModel):
     total_limit: int
-    food_limit: int
-    fuel_limit: int
-    maint_limit: int
+    food_limit: Optional[int] = None
+    fuel_limit: Optional[int] = None
+    maint_limit: Optional[int] = None
+
+class CategoryInput(BaseModel):
+    name: str
+    icon: str = ""
+    keywords: str = ""
+    budget_limit: int = 0
+
+class CategoryUpdate(BaseModel):
+    name: Optional[str] = None
+    icon: Optional[str] = None
+    keywords: Optional[str] = None
+    budget_limit: Optional[int] = None
 
 # 💥 NEW: Every route now demands the x-user-id from the frontend
 @app.post("/api/add")
@@ -109,15 +184,11 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
 
     if not desc: desc = "General Expense"
 
-    category = "Maintenance ⚙️"
-    if '#food' in text or any(w in desc for w in ['soto', 'ayam', 'makan', 'cafe', 'nasi', 'nasgor', 'minum']): category = "Food 🍔"
-    elif '#fuel' in text or any(w in desc for w in ['fuel', 'bensin', 'pertamax', 'parkir', 'gojek']): category = "Fuel 🏍️"
-    elif '#dorm' in text or any(w in desc for w in ['dorm', 'kos', 'rusunawa', 'listrik', 'laundry']): category = "Dorm 🏠"
-
     transaction_id = str(uuid.uuid4())
     created_at = datetime.now().isoformat()
 
     db = get_db()
+    category = categorize(text, desc, get_categories(db, x_user_id))
     cursor = db.cursor()
     cursor.execute(
         """INSERT INTO transactions 
@@ -173,12 +244,8 @@ def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: s
     desc = re.sub(r'#\w+', '', desc).strip()
     if not desc: desc = "General Expense"
 
-    category = "Maintenance ⚙️"
-    if '#food' in text or any(w in desc for w in ['soto', 'ayam', 'makan', 'cafe', 'nasi', 'nasgor', 'minum']): category = "Food 🍔"
-    elif '#fuel' in text or any(w in desc for w in ['fuel', 'bensin', 'pertamax', 'parkir', 'gojek']): category = "Fuel 🏍️"
-    elif '#dorm' in text or any(w in desc for w in ['dorm', 'kos', 'rusunawa', 'listrik', 'laundry']): category = "Dorm 🏠"
-
     db = get_db()
+    category = categorize(text, desc, get_categories(db, x_user_id))
     cursor = db.cursor()
     cursor.execute("""
         UPDATE transactions 
@@ -236,11 +303,74 @@ def get_settings(x_user_id: str = Header(...)):
 def update_settings(data: SettingsInput, x_user_id: str = Header(...)):
     db = get_db()
     cursor = db.cursor()
-    cursor.execute("""
-        UPDATE settings 
-        SET total_limit = %s, food_limit = %s, fuel_limit = %s, maint_limit = %s 
-        WHERE user_id = %s
-    """, (data.total_limit, data.food_limit, data.fuel_limit, data.maint_limit, x_user_id))
+    cursor.execute("UPDATE settings SET total_limit = %s WHERE user_id = %s", (data.total_limit, x_user_id))
     db.commit()
     db.close()
     return {"status": "success"}
+
+@app.get("/api/categories")
+def list_categories(x_user_id: str = Header(...)):
+    db = get_db()
+    cats = get_categories(db, x_user_id)
+    db.close()
+    return cats
+
+@app.post("/api/categories")
+def create_category(data: CategoryInput, x_user_id: str = Header(...)):
+    db = get_db()
+    cats = get_categories(db, x_user_id)
+    sort_order = max([c["sort_order"] or 0 for c in cats], default=-1) + 1
+    category_id = str(uuid.uuid4())
+    cursor = db.cursor()
+    cursor.execute(
+        "INSERT INTO categories (id, user_id, name, icon, keywords, budget_limit, is_default, sort_order, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (category_id, x_user_id, data.name.strip(), data.icon or "", (data.keywords or "").lower(), data.budget_limit, False, sort_order, datetime.now().isoformat()),
+    )
+    db.commit()
+    db.close()
+    return {"status": "success", "id": category_id}
+
+@app.put("/api/categories/{category_id}")
+def update_category(category_id: str, data: CategoryUpdate, x_user_id: str = Header(...)):
+    db = get_db()
+    cats = get_categories(db, x_user_id)
+    cat = next((c for c in cats if c["id"] == category_id), None)
+    if not cat:
+        db.close()
+        raise HTTPException(status_code=404, detail="Category not found.")
+    old_label = cat["label"]
+    new_name = data.name.strip() if data.name else cat["name"]
+    new_icon = data.icon if data.icon is not None else cat["icon"]
+    new_label = f"{new_name} {new_icon}".strip() if new_icon else new_name
+    cursor = db.cursor()
+    cursor.execute(
+        "UPDATE categories SET name = %s, icon = %s, keywords = %s, budget_limit = %s WHERE id = %s AND user_id = %s",
+        (new_name, new_icon, (data.keywords.lower() if data.keywords is not None else cat["keywords"]), data.budget_limit if data.budget_limit is not None else cat["budget_limit"], category_id, x_user_id),
+    )
+    if new_label != old_label:
+        cursor.execute("UPDATE transactions SET category = %s WHERE user_id = %s AND category = %s", (new_label, x_user_id, old_label))
+    db.commit()
+    db.close()
+    return {"status": "success"}
+
+@app.delete("/api/categories/{category_id}")
+def delete_category(category_id: str, x_user_id: str = Header(...)):
+    db = get_db()
+    cats = get_categories(db, x_user_id)
+    cat = next((c for c in cats if c["id"] == category_id), None)
+    if not cat:
+        db.close()
+        raise HTTPException(status_code=404, detail="Category not found.")
+    if cat["is_default"]:
+        db.close()
+        raise HTTPException(status_code=400, detail="The default category cannot be deleted.")
+    default_cat = next((c for c in cats if c["is_default"]), None)
+    default_label = default_cat["label"] if default_cat else "Maintenance ⚙️"
+    cursor = db.cursor()
+    cursor.execute("SELECT COUNT(*) FROM transactions WHERE user_id = %s AND category = %s", (x_user_id, cat["label"]))
+    reassigned = cursor.fetchone()[0]
+    cursor.execute("UPDATE transactions SET category = %s WHERE user_id = %s AND category = %s", (default_label, x_user_id, cat["label"]))
+    cursor.execute("DELETE FROM categories WHERE id = %s AND user_id = %s", (category_id, x_user_id))
+    db.commit()
+    db.close()
+    return {"status": "success", "reassigned": reassigned, "default_category": default_label}
