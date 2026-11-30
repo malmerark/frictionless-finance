@@ -274,7 +274,7 @@ export default function Home() {
   const handleSettleUp = async () => {
     if (!activeLedgerId) return;
     try {
-      const res = await fetch(`${API_URL}/api/ledgers/${activeLedgerId}/settle`, { method: "POST", headers: secureHeaders });
+      const res = await fetch(`${API_URL}/api/ledgers/${activeLedgerId}/settle`, { method: "POST", headers: secureHeaders, body: JSON.stringify({}) });
       if (!res.ok) throw new Error("Settle failed: " + res.status);
       fetchData(activeLedgerId);
     } catch (e: any) { console.error("Settle Up Failed: " + e.message); setSaveError("Couldn't settle up — check your connection and try again."); }
