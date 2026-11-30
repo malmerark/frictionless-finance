@@ -1,6 +1,7 @@
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import json
+import random
 import re
 import urllib.request
 import uuid
@@ -85,6 +86,25 @@ def ensure_tables():
         source TEXT
     )
 ''')
+        cursor.execute('''
+    CREATE TABLE IF NOT EXISTS shared_ledgers (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        invite_code TEXT UNIQUE,
+        created_by TEXT,
+        created_at TEXT
+    )
+''')
+        cursor.execute('''
+    CREATE TABLE IF NOT EXISTS ledger_members (
+        ledger_id TEXT,
+        user_id TEXT,
+        display_name TEXT,
+        joined_at TEXT,
+        PRIMARY KEY (ledger_id, user_id)
+    )
+''')
+        cursor.execute("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS ledger_id TEXT")
         db.commit()
     finally:
         db.close()
@@ -204,6 +224,19 @@ def categorize(text, desc, categories):
 
 class TransactionInput(BaseModel):
     text: str
+    ledger_id: Optional[str] = None
+
+class LedgerInput(BaseModel):
+    name: str
+    display_name: Optional[str] = None
+
+class JoinInput(BaseModel):
+    code: str
+    display_name: Optional[str] = None
+
+class SettleInput(BaseModel):
+    amount: Optional[int] = None
+    to_user_id: Optional[str] = None
 
 class SettingsInput(BaseModel):
     total_limit: int
@@ -271,14 +304,18 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     created_at = datetime.now().isoformat()
 
     db = get_db()
+    ledger_id = data.ledger_id or None
+    if ledger_id and not _is_member(db, ledger_id, x_user_id):
+        db.close()
+        raise HTTPException(status_code=403, detail="Not a member of this ledger.")
     category = categorize(text, desc, get_categories(db, x_user_id))
     currency = explicit_currency or get_default_currency(db, x_user_id)
     cursor = db.cursor()
     cursor.execute(
         """INSERT INTO transactions 
-        (id, user_id, amount, description, category, is_split, split_amount, owed_by, created_at, currency) 
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (transaction_id, x_user_id, amount, desc, category, is_split, split_amount, owed_by, created_at, currency)
+        (id, user_id, amount, description, category, is_split, split_amount, owed_by, created_at, currency, ledger_id) 
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+        (transaction_id, x_user_id, amount, desc, category, is_split, split_amount, owed_by, created_at, currency, ledger_id)
     )
     db.commit()
     db.close()
@@ -286,10 +323,16 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     return {"status": "success"}
 
 @app.get("/api/transactions")
-def get_transactions(x_user_id: str = Header(...)):
+def get_transactions(ledger_id: Optional[str] = None, x_user_id: str = Header(...)):
     db = get_db()
     cursor = db.cursor(cursor_factory=RealDictCursor)
-    cursor.execute("SELECT * FROM transactions WHERE user_id = %s ORDER BY created_at DESC", (x_user_id,))
+    if ledger_id:
+        if not _is_member(db, ledger_id, x_user_id):
+            db.close()
+            raise HTTPException(status_code=403, detail="Not a member of this ledger.")
+        cursor.execute("SELECT * FROM transactions WHERE ledger_id = %s ORDER BY created_at DESC", (ledger_id,))
+    else:
+        cursor.execute("SELECT * FROM transactions WHERE user_id = %s AND ledger_id IS NULL ORDER BY created_at DESC", (x_user_id,))
     rows = cursor.fetchall()
     db.close()
     return rows
@@ -335,6 +378,19 @@ def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: s
     if not desc: desc = "General Expense"
 
     db = get_db()
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT user_id, ledger_id FROM transactions WHERE id = %s", (transaction_id,))
+    row = cursor.fetchone()
+    if not row:
+        db.close()
+        raise HTTPException(status_code=404, detail="Transaction not found.")
+    if row["ledger_id"]:
+        if not _is_member(db, row["ledger_id"], x_user_id) or row["user_id"] != x_user_id:
+            db.close()
+            raise HTTPException(status_code=403, detail="Only the payer can edit an entry in a shared ledger.")
+    elif row["user_id"] != x_user_id:
+        db.close()
+        raise HTTPException(status_code=403, detail="Not your entry.")
     category = categorize(text, desc, get_categories(db, x_user_id))
     cursor = db.cursor()
     currency = explicit_currency or get_default_currency(db, x_user_id)
@@ -351,6 +407,19 @@ def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: s
 @app.delete("/api/transactions/{transaction_id}")
 def delete_transaction(transaction_id: str, x_user_id: str = Header(...)):
     db = get_db()
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT user_id, ledger_id FROM transactions WHERE id = %s", (transaction_id,))
+    row = cursor.fetchone()
+    if not row:
+        db.close()
+        raise HTTPException(status_code=404, detail="Transaction not found.")
+    if row["ledger_id"]:
+        if not _is_member(db, row["ledger_id"], x_user_id) or row["user_id"] != x_user_id:
+            db.close()
+            raise HTTPException(status_code=403, detail="Only the payer can delete an entry in a shared ledger.")
+    elif row["user_id"] != x_user_id:
+        db.close()
+        raise HTTPException(status_code=403, detail="Not your entry.")
     cursor = db.cursor()
     cursor.execute("DELETE FROM transactions WHERE id = %s AND user_id = %s", (transaction_id, x_user_id))
     db.commit()
@@ -478,3 +547,193 @@ def delete_category(category_id: str, x_user_id: str = Header(...)):
     db.commit()
     db.close()
     return {"status": "success", "reassigned": reassigned, "default_category": default_label}
+
+
+INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+def _new_invite_code(db):
+    cursor = db.cursor()
+    for _ in range(5):
+        code = "".join(random.choice(INVITE_ALPHABET) for _ in range(6))
+        cursor.execute("SELECT id FROM shared_ledgers WHERE invite_code = %s", (code,))
+        if not cursor.fetchone():
+            return code
+    raise HTTPException(status_code=500, detail="Could not generate an invite code. Try again.")
+
+def _get_members(db, ledger_id):
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT user_id, display_name FROM ledger_members WHERE ledger_id = %s ORDER BY joined_at ASC", (ledger_id,))
+    return [dict(r) for r in cursor.fetchall()]
+
+def _is_member(db, ledger_id, user_id):
+    cursor = db.cursor()
+    cursor.execute("SELECT 1 FROM ledger_members WHERE ledger_id = %s AND user_id = %s", (ledger_id, user_id))
+    return cursor.fetchone() is not None
+
+def _get_ledger(db, ledger_id):
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT * FROM shared_ledgers WHERE id = %s", (ledger_id,))
+    row = cursor.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Ledger not found.")
+    return dict(row)
+
+def _compute_balances(db, ledger_id):
+    """Net per member id. Positive net = others owe this member."""
+    members = _get_members(db, ledger_id)
+    nets = {m["user_id"]: 0 for m in members}
+    by_name = {m["display_name"].lower(): m["user_id"] for m in members}
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT * FROM transactions WHERE ledger_id = %s", (ledger_id,))
+    for t in cursor.fetchall():
+        if t["is_settled"]:
+            continue
+        if not t["is_split"] or not t["owed_by"]:
+            continue
+        owed_id = by_name.get(t["owed_by"].lower())
+        if owed_id is None or t["user_id"] not in nets:
+            continue
+        s = t["split_amount"] or 0
+        if s > 0:
+            nets[t["user_id"]] += s
+            nets[owed_id] -= s
+        elif s < 0:
+            nets[t["user_id"]] -= abs(s)
+            nets[owed_id] += abs(s)
+    return members, nets
+
+@app.post("/api/ledgers")
+def create_ledger(data: LedgerInput, x_user_id: str = Header(...)):
+    name = (data.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="A ledger name is required.")
+    display_name = (data.display_name or "").strip() or x_user_id
+    db = get_db()
+    ledger_id = str(uuid.uuid4())
+    code = _new_invite_code(db)
+    cursor = db.cursor()
+    cursor.execute(
+        "INSERT INTO shared_ledgers (id, name, invite_code, created_by, created_at) VALUES (%s, %s, %s, %s, %s)",
+        (ledger_id, name, code, x_user_id, datetime.now().isoformat()),
+    )
+    cursor.execute(
+        "INSERT INTO ledger_members (ledger_id, user_id, display_name, joined_at) VALUES (%s, %s, %s, %s)",
+        (ledger_id, x_user_id, display_name, datetime.now().isoformat()),
+    )
+    db.commit()
+    db.close()
+    return {"id": ledger_id, "name": name, "invite_code": code, "invite_link": f"https://frictionless-finance.vercel.app/?join={code}"}
+
+@app.get("/api/ledgers")
+def list_ledgers(x_user_id: str = Header(...)):
+    db = get_db()
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute(
+        "SELECT l.* FROM shared_ledgers l JOIN ledger_members m ON m.ledger_id = l.id WHERE m.user_id = %s ORDER BY l.created_at ASC",
+        (x_user_id,),
+    )
+    ledgers = [dict(r) for r in cursor.fetchall()]
+    out = []
+    for led in ledgers:
+        out.append({"id": led["id"], "name": led["name"], "invite_code": led["invite_code"], "members": _get_members(db, led["id"])})
+    db.close()
+    return out
+
+@app.post("/api/ledgers/join")
+def join_ledger(data: JoinInput, x_user_id: str = Header(...)):
+    code = (data.code or "").strip().upper()
+    display_name = (data.display_name or "").strip() or x_user_id
+    db = get_db()
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT * FROM shared_ledgers WHERE invite_code = %s", (code,))
+    row = cursor.fetchone()
+    if not row:
+        db.close()
+        raise HTTPException(status_code=404, detail="Invite code not found.")
+    ledger = dict(row)
+    if not _is_member(db, ledger["id"], x_user_id):
+        cursor = db.cursor()
+        cursor.execute(
+            "INSERT INTO ledger_members (ledger_id, user_id, display_name, joined_at) VALUES (%s, %s, %s, %s)",
+            (ledger["id"], x_user_id, display_name, datetime.now().isoformat()),
+        )
+        db.commit()
+    members = _get_members(db, ledger["id"])
+    db.close()
+    return {"id": ledger["id"], "name": ledger["name"], "invite_code": ledger["invite_code"], "members": members}
+
+@app.get("/api/ledgers/{ledger_id}/balances")
+def get_balances(ledger_id: str, x_user_id: str = Header(...)):
+    db = get_db()
+    try:
+        _get_ledger(db, ledger_id)
+        if not _is_member(db, ledger_id, x_user_id):
+            raise HTTPException(status_code=403, detail="Not a member of this ledger.")
+        members, nets = _compute_balances(db, ledger_id)
+        names = {m["user_id"]: m["display_name"] for m in members}
+        out_members = [{"user_id": m["user_id"], "display_name": m["display_name"], "net": nets[m["user_id"]]} for m in members]
+        nonzero = [(uid, n) for uid, n in nets.items() if n != 0]
+        pair = None
+        if len(nonzero) == 2:
+            (u1, n1), (u2, n2) = nonzero
+            if n1 < 0 and n2 > 0:
+                pair = {"debtor_id": u1, "debtor_name": names[u1], "creditor_id": u2, "creditor_name": names[u2], "amount": abs(n1)}
+            elif n2 < 0 and n1 > 0:
+                pair = {"debtor_id": u2, "debtor_name": names[u2], "creditor_id": u1, "creditor_name": names[u1], "amount": abs(n2)}
+        return {"members": out_members, "pair": pair}
+    finally:
+        db.close()
+
+@app.post("/api/ledgers/{ledger_id}/settle")
+def settle_ledger(ledger_id: str, data: SettleInput, x_user_id: str = Header(...)):
+    db = get_db()
+    try:
+        _get_ledger(db, ledger_id)
+        if not _is_member(db, ledger_id, x_user_id):
+            raise HTTPException(status_code=403, detail="Not a member of this ledger.")
+        members, nets = _compute_balances(db, ledger_id)
+        names = {m["user_id"]: m["display_name"] for m in members}
+        nonzero = [(uid, n) for uid, n in nets.items() if n != 0]
+        if not nonzero:
+            raise HTTPException(status_code=400, detail="Nothing is owed in this ledger.")
+        debtors = [uid for uid, n in nonzero if n < 0]
+        creditors = [uid for uid, n in nonzero if n > 0]
+        if not debtors or not creditors:
+            raise HTTPException(status_code=400, detail="Nothing is owed in this ledger.")
+        debtor_id = x_user_id if x_user_id in debtors else debtors[0]
+        creditor_id = data.to_user_id or creditors[0]
+        if creditor_id == debtor_id:
+            raise HTTPException(status_code=400, detail="Cannot settle with yourself.")
+        if creditor_id not in nets:
+            raise HTTPException(status_code=400, detail="Unknown member.")
+        amount = data.amount if data.amount else abs(nets[debtor_id])
+        if amount <= 0:
+            raise HTTPException(status_code=400, detail="Amount must be positive.")
+        currency = get_default_currency(db, x_user_id)
+        entry_id = str(uuid.uuid4())
+        cursor = db.cursor()
+        cursor.execute(
+            """INSERT INTO transactions
+            (id, user_id, amount, description, category, is_split, split_amount, owed_by, created_at, currency, ledger_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (entry_id, debtor_id, amount, "Settle up", "Settle up 💸", True, amount, names[creditor_id], datetime.now().isoformat(), currency, ledger_id),
+        )
+        db.commit()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
+        cursor.execute("SELECT * FROM transactions WHERE id = %s", (entry_id,))
+        return dict(cursor.fetchone())
+    finally:
+        db.close()
+
+@app.delete("/api/ledgers/{ledger_id}/leave")
+def leave_ledger(ledger_id: str, x_user_id: str = Header(...)):
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute("DELETE FROM ledger_members WHERE ledger_id = %s AND user_id = %s", (ledger_id, x_user_id))
+    cursor.execute("SELECT COUNT(*) FROM ledger_members WHERE ledger_id = %s", (ledger_id,))
+    remaining = cursor.fetchone()[0]
+    if remaining == 0:
+        cursor.execute("DELETE FROM shared_ledgers WHERE id = %s", (ledger_id,))
+    db.commit()
+    db.close()
+    return {"status": "success"}
