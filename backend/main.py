@@ -1,6 +1,8 @@
 import psycopg2
 from psycopg2.extras import RealDictCursor
+import json
 import re
+import urllib.request
 import uuid
 from datetime import datetime
 from fastapi import FastAPI, HTTPException, Header
@@ -44,7 +46,8 @@ def ensure_tables():
         split_amount INTEGER,
         owed_by TEXT,
         created_at TEXT,
-        is_settled BOOLEAN DEFAULT false
+        is_settled BOOLEAN DEFAULT false,
+        currency TEXT DEFAULT 'IDR'
     )
 ''')
         cursor.execute('''
@@ -53,7 +56,9 @@ def ensure_tables():
         total_limit INTEGER,
         food_limit INTEGER,
         fuel_limit INTEGER,
-        maint_limit INTEGER
+        maint_limit INTEGER,
+        default_currency TEXT DEFAULT 'IDR',
+        manual_fx_rate NUMERIC
     )
 ''')
         cursor.execute('''
@@ -69,6 +74,17 @@ def ensure_tables():
         created_at TEXT
     )
 ''')
+        cursor.execute("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS currency TEXT DEFAULT 'IDR'")
+        cursor.execute("ALTER TABLE settings ADD COLUMN IF NOT EXISTS default_currency TEXT DEFAULT 'IDR'")
+        cursor.execute("ALTER TABLE settings ADD COLUMN IF NOT EXISTS manual_fx_rate NUMERIC")
+        cursor.execute('''
+    CREATE TABLE IF NOT EXISTS fx_rates (
+        pair TEXT PRIMARY KEY,
+        rate NUMERIC,
+        fetched_at TEXT,
+        source TEXT
+    )
+''')
         db.commit()
     finally:
         db.close()
@@ -77,6 +93,65 @@ def ensure_tables():
 def get_db():
     ensure_tables()
     return _connect()
+
+def _fetch_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "FrictionlessFinance/1.0"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _cache_fx_rate(db, rate, date, source):
+    cursor = db.cursor()
+    cursor.execute(
+        "INSERT INTO fx_rates (pair, rate, fetched_at, source) VALUES (%s, %s, %s, %s) "
+        "ON CONFLICT (pair) DO UPDATE SET rate = EXCLUDED.rate, fetched_at = EXCLUDED.fetched_at, source = EXCLUDED.source",
+        ("CNY_IDR", rate, str(date), source),
+    )
+    db.commit()
+
+
+def get_cny_idr_rate(db, user_id):
+    """IDR per 1 CNY. Manual override (per-user settings) wins, then
+    Frankfurter, then open.er-api, then the last cached rate."""
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT manual_fx_rate FROM settings WHERE user_id = %s", (user_id,))
+    row = cursor.fetchone()
+    if row and row["manual_fx_rate"]:
+        return {"rate": float(row["manual_fx_rate"]), "date": datetime.now().date().isoformat(), "source": "manual"}
+    try:
+        data = _fetch_json("https://api.frankfurter.dev/v1/latest?base=CNY&symbols=IDR")
+        rate = float(data["rates"]["IDR"])
+        date = data.get("date") or datetime.now().date().isoformat()
+        _cache_fx_rate(db, rate, date, "frankfurter")
+        return {"rate": rate, "date": date, "source": "frankfurter"}
+    except Exception:
+        pass
+    try:
+        data = _fetch_json("https://open.er-api.com/v6/latest/CNY")
+        rate = float(data["rates"]["IDR"])
+        try:
+            date = datetime.strptime(data["time_last_update_utc"], "%a, %d %b %Y %H:%M:%S %z").date().isoformat()
+        except Exception:
+            date = datetime.now().date().isoformat()
+        _cache_fx_rate(db, rate, date, "open.er-api")
+        return {"rate": rate, "date": date, "source": "open.er-api"}
+    except Exception:
+        pass
+    cursor.execute("SELECT rate, fetched_at, source FROM fx_rates WHERE pair = %s", ("CNY_IDR",))
+    cached = cursor.fetchone()
+    if cached:
+        return {"rate": float(cached["rate"]), "date": cached["fetched_at"], "source": "cached:" + (cached["source"] or "unknown")}
+    raise HTTPException(status_code=503, detail="Exchange rate unavailable. Check your connection and try again.")
+
+
+def get_default_currency(db, user_id):
+    cursor = db.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT default_currency FROM settings WHERE user_id = %s", (user_id,))
+    row = cursor.fetchone()
+    if row and row["default_currency"] in ("IDR", "CNY"):
+        return row["default_currency"]
+    return "IDR"
+
 
 DEFAULT_CATEGORIES = [
     ("Food", "🍔", "soto,ayam,makan,cafe,nasi,nasgor,minum", 1920000, False),
@@ -100,7 +175,7 @@ def ensure_categories(db, user_id):
         limits = {"Food": row["food_limit"] or 0, "Fuel": row["fuel_limit"] or 0, "Dorm": 0, "Maintenance": row["maint_limit"] or 0}
     for i, (name, icon, keywords, default_limit, is_default) in enumerate(DEFAULT_CATEGORIES):
         cursor.execute(
-            "INSERT INTO categories (id, user_id, name, icon, keywords, budget_limit, is_default, sort_order, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO categories (id, user_id, name, icon, keywords, budget_limit, is_default, sort_order, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (str(uuid.uuid4()), user_id, name, icon, keywords, limits[name], is_default, i, datetime.now().isoformat()),
         )
     db.commit()
@@ -135,6 +210,8 @@ class SettingsInput(BaseModel):
     food_limit: Optional[int] = None
     fuel_limit: Optional[int] = None
     maint_limit: Optional[int] = None
+    default_currency: Optional[str] = None
+    manual_fx_rate: Optional[float] = None
 
 class CategoryInput(BaseModel):
     name: str
@@ -153,6 +230,7 @@ class CategoryUpdate(BaseModel):
 def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     text = data.text.lower()
     i_owe = text.startswith("owe ")
+    explicit_currency = "CNY" if ("¥" in text or "cny" in text or "rmb" in text) else None
 
     match = re.search(r'(\d+)\s*k?', text)
     if not match:
@@ -181,6 +259,7 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     if i_owe: desc = desc.replace('owe', '', 1).strip()
     if person_match: desc = desc.replace(person_match.group(0), '').strip()
     desc = re.sub(r'#\w+', '', desc).strip()
+    desc = re.sub(r'¥|\bcny\b|\brmb\b', '', desc).strip()
 
     if not desc: desc = "General Expense"
 
@@ -189,12 +268,13 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
 
     db = get_db()
     category = categorize(text, desc, get_categories(db, x_user_id))
+    currency = explicit_currency or get_default_currency(db, x_user_id)
     cursor = db.cursor()
     cursor.execute(
         """INSERT INTO transactions 
-        (id, user_id, amount, description, category, is_split, split_amount, owed_by, created_at) 
+        (id, user_id, amount, description, category, is_split, split_amount, owed_by, created_at, currency) 
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (transaction_id, x_user_id, amount, desc, category, is_split, split_amount, owed_by, created_at)
+        (transaction_id, x_user_id, amount, desc, category, is_split, split_amount, owed_by, created_at, currency)
     )
     db.commit()
     db.close()
@@ -214,6 +294,7 @@ def get_transactions(x_user_id: str = Header(...)):
 def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: str = Header(...)):
     text = data.text.lower()
     i_owe = text.startswith("owe ")
+    explicit_currency = "CNY" if ("¥" in text or "cny" in text or "rmb" in text) else None
 
     match = re.search(r'(\d+)\s*k?', text)
     if not match:
@@ -242,16 +323,20 @@ def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: s
     if i_owe: desc = desc.replace('owe', '', 1).strip()
     if person_match: desc = desc.replace(person_match.group(0), '').strip()
     desc = re.sub(r'#\w+', '', desc).strip()
+    desc = re.sub(r'¥|\bcny\b|\brmb\b', '', desc).strip()
     if not desc: desc = "General Expense"
 
     db = get_db()
     category = categorize(text, desc, get_categories(db, x_user_id))
     cursor = db.cursor()
+    cursor.execute("SELECT currency FROM transactions WHERE id = %s AND user_id = %s", (transaction_id, x_user_id))
+    existing = cursor.fetchone()
+    currency = explicit_currency or (existing[0] if existing and existing[0] else "IDR")
     cursor.execute("""
         UPDATE transactions 
-        SET amount = %s, description = %s, category = %s, is_split = %s, split_amount = %s, owed_by = %s
+        SET amount = %s, description = %s, category = %s, is_split = %s, split_amount = %s, owed_by = %s, currency = %s
         WHERE id = %s AND user_id = %s
-    """, (amount, desc, category, is_split, split_amount, owed_by, transaction_id, x_user_id))
+    """, (amount, desc, category, is_split, split_amount, owed_by, currency, transaction_id, x_user_id))
     db.commit()
     db.close()
 
@@ -303,10 +388,23 @@ def get_settings(x_user_id: str = Header(...)):
 def update_settings(data: SettingsInput, x_user_id: str = Header(...)):
     db = get_db()
     cursor = db.cursor()
-    cursor.execute("UPDATE settings SET total_limit = %s WHERE user_id = %s", (data.total_limit, x_user_id))
+    cursor.execute(
+        "UPDATE settings SET total_limit = %s, default_currency = COALESCE(%s, default_currency), manual_fx_rate = %s WHERE user_id = %s",
+        (data.total_limit, data.default_currency, data.manual_fx_rate, x_user_id),
+    )
     db.commit()
     db.close()
     return {"status": "success"}
+
+@app.get("/api/fx-rates")
+def get_fx_rates(x_user_id: str = Header(...)):
+    db = get_db()
+    try:
+        info = get_cny_idr_rate(db, x_user_id)
+    finally:
+        db.close()
+    return {"base": "CNY", "rates": {"IDR": info["rate"]}, "date": info["date"], "source": info["source"]}
+
 
 @app.get("/api/categories")
 def list_categories(x_user_id: str = Header(...)):
