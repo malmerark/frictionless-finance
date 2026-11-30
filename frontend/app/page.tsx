@@ -16,13 +16,16 @@ export default function Home() {
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [budgetCaps, setBudgetCaps] = useState({ total_limit: 2500000, food_limit: 1920000, fuel_limit: 168000, maint_limit: 412000 });
+  const [budgetCaps, setBudgetCaps] = useState<{ total_limit: number; food_limit: number; fuel_limit: number; maint_limit: number; default_currency: string; manual_fx_rate: number | null }>({ total_limit: 2500000, food_limit: 1920000, fuel_limit: 168000, maint_limit: 412000, default_currency: "IDR", manual_fx_rate: null });
   const [categories, setCategories] = useState<any[]>([]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [tempCaps, setTempCaps] = useState(budgetCaps);
   const [tempCategories, setTempCategories] = useState<any[]>([]);
   const [categoriesToDelete, setCategoriesToDelete] = useState<string[]>([]);
   const [pendingDelete, setPendingDelete] = useState<any | null>(null);
+  const [activeTab, setActiveTab] = useState<string>("All");
+  const [fxRate, setFxRate] = useState<{ rate: number; date: string; source: string } | null>(null);
+  const [tempManualRate, setTempManualRate] = useState("");
 
   const secureHeaders = {
     "Content-Type": "application/json",
@@ -32,10 +35,11 @@ export default function Home() {
   const fetchData = async () => {
     if (!user) return;
     try {
-      const [txRes, setRes, catRes] = await Promise.all([
+      const [txRes, setRes, catRes, fxRes] = await Promise.all([
         fetch(`${API_URL}/api/transactions`, { headers: secureHeaders }),
         fetch(`${API_URL}/api/settings`, { headers: secureHeaders }),
-        fetch(`${API_URL}/api/categories`, { headers: secureHeaders })
+        fetch(`${API_URL}/api/categories`, { headers: secureHeaders }),
+        fetch(`${API_URL}/api/fx-rates`, { headers: secureHeaders })
       ]);
       if (txRes.ok) setTransactions(await txRes.json());
       if (setRes.ok) {
@@ -48,6 +52,7 @@ export default function Home() {
         setCategories(cats);
         setTempCategories(cats);
       }
+      if (fxRes.ok) setFxRate(await fxRes.json());
     } catch (error: any) { console.error("Network Failed: " + error.message); }
   };
 
@@ -57,7 +62,7 @@ export default function Home() {
     try {
       await fetch(`${API_URL}/api/settings`, {
         method: "PUT", headers: secureHeaders,
-        body: JSON.stringify({ total_limit: tempCaps.total_limit }),
+        body: JSON.stringify({ total_limit: tempCaps.total_limit, default_currency: tempCaps.default_currency || "IDR", manual_fx_rate: tempManualRate.trim() === "" ? null : Number(tempManualRate) }),
       });
       for (const id of categoriesToDelete) {
         await fetch(`${API_URL}/api/categories/${id}`, { method: "DELETE", headers: secureHeaders });
@@ -73,7 +78,7 @@ export default function Home() {
       }
       setCategoriesToDelete([]);
       setPendingDelete(null);
-      setBudgetCaps(tempCaps);
+      setBudgetCaps({ ...tempCaps, manual_fx_rate: tempManualRate.trim() === "" ? null : Number(tempManualRate) });
       setIsSettingsOpen(false);
       fetchData();
     } catch (e: any) { console.error("Settings Save Failed: " + e.message); }
@@ -128,6 +133,7 @@ export default function Home() {
     if (t.is_split && t.split_amount < 0) parts.push("owe");
     const displayAmt = (t.amount >= 1000 && t.amount % 1000 === 0) ? `${t.amount / 1000}k` : t.amount.toString();
     parts.push(displayAmt);
+    if ((t.currency || "IDR") === "CNY") parts.push("cny");
     parts.push(t.description);
     if (t.is_split && t.owed_by) {
       if (t.split_amount < 0) parts.push(`@${t.owed_by}`);
@@ -176,7 +182,21 @@ export default function Home() {
            `${d.toLocaleString('en-US', { month: 'long' })} ${d.getDate()}, ${d.getFullYear()}` === selectedPeriod;
   });
 
-  const finalTransactions = timeFilteredTransactions.filter(t => 
+  const availableCurrencies = Array.from(new Set(transactions.map((t) => t.currency || "IDR")));
+  const displayCurrency = activeTab === "All" ? (budgetCaps.default_currency || "IDR") : activeTab;
+  const toDisplay = (amount: number, currency?: string) => {
+    const cur = currency || "IDR";
+    if (cur === displayCurrency) return amount;
+    if (!fxRate) return amount;
+    if (cur === "CNY" && displayCurrency === "IDR") return Math.round(amount * fxRate.rate);
+    if (cur === "IDR" && displayCurrency === "CNY") return Math.round(amount / fxRate.rate);
+    return amount;
+  };
+  const formatIn = (num: number, currency: string) => currency === "CNY" ? `¥${num.toLocaleString("en-US")}` : `Rp ${num.toLocaleString("id-ID")}`;
+  const formatMoney = (num: number) => formatIn(num, displayCurrency);
+  const tabFilteredTransactions = timeFilteredTransactions.filter(t => activeTab === "All" ? true : (t.currency || "IDR") === activeTab);
+
+  const finalTransactions = tabFilteredTransactions.filter(t => 
     t.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
     t.category.toLowerCase().includes(searchQuery.toLowerCase()) ||
     (t.owed_by && t.owed_by.toLowerCase().includes(searchQuery.toLowerCase()))
@@ -185,15 +205,17 @@ export default function Home() {
   let actualTotal = 0; let nominalTotal = 0;
   const spentByCategory: Record<string, number> = {};
 
-  timeFilteredTransactions.forEach(t => {
-    let actualCost = t.amount; let nominalCost = t.amount;
+  tabFilteredTransactions.forEach(t => {
+    const dispAmount = toDisplay(t.amount, t.currency);
+    const dispSplit = toDisplay(t.split_amount, t.currency);
+    let actualCost = dispAmount; let nominalCost = dispAmount;
     if (t.is_split) {
       if (t.split_amount > 0) {
-        actualCost = t.amount - t.split_amount; 
-        nominalCost = t.is_settled ? (t.amount - t.split_amount) : t.amount; 
+        actualCost = dispAmount - dispSplit; 
+        nominalCost = t.is_settled ? (dispAmount - dispSplit) : dispAmount; 
       } else if (t.split_amount < 0) {
-        actualCost = Math.abs(t.split_amount); 
-        nominalCost = t.is_settled ? Math.abs(t.split_amount) : 0; 
+        actualCost = Math.abs(dispSplit); 
+        nominalCost = t.is_settled ? Math.abs(dispSplit) : 0; 
       }
     }
     actualTotal += actualCost; nominalTotal += nominalCost;
@@ -203,10 +225,10 @@ export default function Home() {
   const owedToMeDict: { [key: string]: number } = {};
   const iOweDict: { [key: string]: number } = {};
 
-  timeFilteredTransactions.forEach(t => {
+  tabFilteredTransactions.forEach(t => {
     if (t.is_split && t.owed_by && !t.is_settled) {
-      if (t.split_amount > 0) owedToMeDict[t.owed_by] = (owedToMeDict[t.owed_by] || 0) + t.split_amount;
-      else if (t.split_amount < 0) iOweDict[t.owed_by] = (iOweDict[t.owed_by] || 0) + Math.abs(t.split_amount);
+      if (t.split_amount > 0) owedToMeDict[t.owed_by] = (owedToMeDict[t.owed_by] || 0) + toDisplay(t.split_amount, t.currency);
+      else if (t.split_amount < 0) iOweDict[t.owed_by] = (iOweDict[t.owed_by] || 0) + Math.abs(toDisplay(t.split_amount, t.currency));
     }
   });
 
@@ -225,7 +247,7 @@ export default function Home() {
           <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 w-full max-w-md shadow-2xl min-w-0">
             <h2 className="text-xl font-bold tracking-tight text-white flex justify-between mb-6">
               Budget & Categories
-              <button onClick={() => { setIsSettingsOpen(false); setTempCaps(budgetCaps); setTempCategories(categories); setCategoriesToDelete([]); setPendingDelete(null); }} className="text-gray-500 hover:text-white transition-colors">✕</button>
+              <button onClick={() => { setIsSettingsOpen(false); setTempCaps(budgetCaps); setTempCategories(categories); setCategoriesToDelete([]); setPendingDelete(null); setTempManualRate(budgetCaps.manual_fx_rate ? String(budgetCaps.manual_fx_rate) : ""); }} className="text-gray-500 hover:text-white transition-colors">✕</button>
             </h2>
             
             {(() => {
@@ -252,6 +274,26 @@ export default function Home() {
                       <p className={`text-[10px] ml-2 font-medium ${remaining < 0 ? 'text-red-500' : 'text-gray-500'}`}>
                         {remaining < 0 ? 'Over budget by ' : 'Unallocated: '} {formatIDR(Math.abs(remaining))}
                       </p>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-xs text-gray-400 font-medium ml-1">Default currency</label>
+                      <div className="flex gap-2">
+                        <button type="button" onClick={() => setTempCaps({...tempCaps, default_currency: "IDR"})} className={`flex-1 py-2.5 rounded-xl text-sm font-bold transition-all ${(tempCaps.default_currency || "IDR") === "IDR" ? "bg-emerald-500 text-white" : "bg-[#1a1a1a] border border-white/10 text-gray-300 hover:bg-white/5"}`}>Rp IDR</button>
+                        <button type="button" onClick={() => setTempCaps({...tempCaps, default_currency: "CNY"})} className={`flex-1 py-2.5 rounded-xl text-sm font-bold transition-all ${(tempCaps.default_currency || "IDR") === "CNY" ? "bg-emerald-500 text-white" : "bg-[#1a1a1a] border border-white/10 text-gray-300 hover:bg-white/5"}`}>¥ CNY</button>
+                      </div>
+                      <p className="text-[10px] text-gray-500 ml-1">The “All” tab converts everything into this currency, and new entries without a currency are assumed to be in it.</p>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-xs text-gray-400 font-medium ml-1">Custom exchange rate (optional)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={tempManualRate}
+                        placeholder="e.g. 2700"
+                        onChange={(e) => setTempManualRate(e.target.value.replace(/[^0-9.]/g, ""))}
+                        className="w-full bg-[#1a1a1a] border border-white/10 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition-all text-sm"
+                      />
+                      <p className="text-[10px] text-gray-500 ml-1">CNY → IDR rate your bank actually gave you. Leave empty to use the live market rate.</p>
                     </div>
                     <div className="pt-2 border-t border-white/5">
                       <p className="text-xs text-gray-400 font-medium ml-1 mb-2">Categories</p>
@@ -328,7 +370,7 @@ export default function Home() {
           
           <div className="flex-1 overflow-y-auto p-4 space-y-6">
             <div className="space-y-2 border-b border-white/5 pb-4">
-              <button onClick={() => handleMenuAction(() => { setTempCategories(categories); setCategoriesToDelete([]); setPendingDelete(null); setIsSettingsOpen(true); })} className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium text-gray-400 hover:bg-white/5 hover:text-white transition-all">
+              <button onClick={() => handleMenuAction(() => { setTempCaps(budgetCaps); setTempCategories(categories); setCategoriesToDelete([]); setPendingDelete(null); setTempManualRate(budgetCaps.manual_fx_rate ? String(budgetCaps.manual_fx_rate) : ""); setIsSettingsOpen(true); })} className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium text-gray-400 hover:bg-white/5 hover:text-white transition-all">
                 <span>⚙️</span> Manage Budget & Categories
               </button>
             </div>
@@ -371,35 +413,38 @@ export default function Home() {
           
           <div className="bg-[#1a1a1a] rounded-2xl p-6 shadow-lg border border-white/5 space-y-4">
             <div>
-              <p className="text-xs font-semibold text-gray-400 tracking-widest uppercase mb-1">Actual Spent in {selectedPeriod}</p>
-              <h1 className="text-4xl font-bold tracking-tight">{formatIDR(actualTotal)}</h1>
-              <p className="text-xs text-gray-500 mt-1 font-medium">Nominal Cash Flow: {formatIDR(nominalTotal)}</p>
+              <p className="text-xs font-semibold text-gray-400 tracking-widest uppercase mb-1">Actual Spent in {selectedPeriod} · {displayCurrency}</p>
+              <h1 className="text-4xl font-bold tracking-tight">{formatMoney(actualTotal)}</h1>
+              <p className="text-xs text-gray-500 mt-1 font-medium">Nominal Cash Flow: {formatMoney(nominalTotal)}</p>
+              {activeTab === "All" && availableCurrencies.includes("CNY") && (
+                <p className="text-[11px] text-gray-500 mt-1 font-medium">{fxRate ? `1 CNY = ${formatIDR(fxRate.rate)} · ${fxRate.date} (${fxRate.source})` : "Exchange rate unavailable — converted amounts shown as entered."}</p>
+              )}
             </div>
             <div className="pt-3 border-t border-white/5 flex gap-4">
               <div className="flex-1 min-w-0 bg-white/5 p-3 rounded-xl border border-emerald-500/10">
                 <p className="text-[10px] font-semibold text-emerald-500 tracking-widest uppercase mb-1">Owed To Me</p>
-                <h2 className="text-lg font-bold text-white mb-2">{formatIDR(totalOwedToMe)}</h2>
-                <div className="text-xs text-gray-400 space-y-1">{Object.entries(owedToMeDict).map(([name, amt]) => (<div key={name} className="flex justify-between"><span>{name}</span> <span className="text-white">{formatIDR(amt)}</span></div>))}</div>
+                <h2 className="text-lg font-bold text-white mb-2">{formatMoney(totalOwedToMe)}</h2>
+                <div className="text-xs text-gray-400 space-y-1">{Object.entries(owedToMeDict).map(([name, amt]) => (<div key={name} className="flex justify-between"><span>{name}</span> <span className="text-white">{formatMoney(amt)}</span></div>))}</div>
               </div>
               <div className="flex-1 min-w-0 bg-white/5 p-3 rounded-xl border border-red-500/10">
                 <p className="text-[10px] font-semibold text-red-500 tracking-widest uppercase mb-1">I Owe</p>
-                <h2 className="text-lg font-bold text-white mb-2">{formatIDR(totalIOwe)}</h2>
-                <div className="text-xs text-gray-400 space-y-1">{Object.entries(iOweDict).map(([name, amt]) => (<div key={name} className="flex justify-between"><span>{name}</span> <span className="text-white">{formatIDR(amt)}</span></div>))}</div>
+                <h2 className="text-lg font-bold text-white mb-2">{formatMoney(totalIOwe)}</h2>
+                <div className="text-xs text-gray-400 space-y-1">{Object.entries(iOweDict).map(([name, amt]) => (<div key={name} className="flex justify-between"><span>{name}</span> <span className="text-white">{formatMoney(amt)}</span></div>))}</div>
               </div>
             </div>
           </div>
 
           <div className="bg-[#1a1a1a] rounded-2xl p-5 shadow-lg border border-white/5 space-y-4">
             <h3 className="text-sm font-bold tracking-wide text-gray-300">Allowance Burn Velocity</h3>
-            <div className="space-y-1.5"><div className="flex justify-between text-xs font-medium"><span className="text-gray-300 font-bold">Total Stipend Limit</span><span className="text-gray-400">{formatIDR(actualTotal)} / {formatIDR(budgetCaps.total_limit)}</span></div><div className="w-full bg-white/10 h-2.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-500 ${getBarColor(actualTotal, budgetCaps.total_limit)}`} style={{ width: `${Math.min((actualTotal / budgetCaps.total_limit) * 100, 100)}%` }}></div></div></div>
+            <div className="space-y-1.5"><div className="flex justify-between text-xs font-medium"><span className="text-gray-300 font-bold">Total Stipend Limit</span><span className="text-gray-400">{formatMoney(actualTotal)} / {formatMoney(toDisplay(budgetCaps.total_limit, "IDR"))}</span></div><div className="w-full bg-white/10 h-2.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-500 ${getBarColor(actualTotal, toDisplay(budgetCaps.total_limit, "IDR"))}`} style={{ width: `${budgetCaps.total_limit > 0 ? Math.min((actualTotal / toDisplay(budgetCaps.total_limit, "IDR")) * 100, 100) : 0}%` }}></div></div></div>
             <div className="pt-2 border-t border-white/5 space-y-3">
               {categories.map((cat) => {
                 const spent = spentByCategory[cat.label] || 0;
-                const cap = Number(cat.budget_limit) || 0;
+                const cap = toDisplay(Number(cat.budget_limit) || 0, "IDR");
                 const barColor = cap > 0 ? getBarColor(spent, cap) : "bg-gray-500";
                 const widthPct = cap > 0 ? Math.min((spent / cap) * 100, 100) : 0;
                 return (
-                  <div key={cat.id} className="space-y-1"><div className="flex justify-between text-[11px]"><span className="text-gray-400">{cat.icon} {cat.name}</span><span className="text-gray-500">{formatIDR(spent)} / {formatIDR(cap)}</span></div><div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: `${widthPct}%` }}></div></div></div>
+                  <div key={cat.id} className="space-y-1"><div className="flex justify-between text-[11px]"><span className="text-gray-400">{cat.icon} {cat.name}</span><span className="text-gray-500">{formatMoney(spent)} / {formatMoney(cap)}</span></div><div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: `${widthPct}%` }}></div></div></div>
                 );
               })}
             </div>
@@ -420,6 +465,14 @@ export default function Home() {
             {searchQuery && <button onClick={() => setSearchQuery("")} className="absolute right-3 top-3 text-xs text-gray-500 hover:text-white">✕</button>}
           </div>
 
+          <div className="flex gap-2">
+            {["All", ...availableCurrencies].map((tab) => (
+              <button key={tab} onClick={() => setActiveTab(tab)} className={`px-4 py-2 rounded-xl text-sm font-semibold transition-all ${activeTab === tab ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30" : "bg-[#1a1a1a] text-gray-400 border border-white/10 hover:text-white"}`}>
+                {tab === "All" ? `All (${budgetCaps.default_currency || "IDR"})` : tab === "IDR" ? "Rp IDR" : "¥ CNY"}
+              </button>
+            ))}
+          </div>
+
           <div className="space-y-4 pt-2 border-l border-white/10 ml-2 pl-4">
              {finalTransactions.length === 0 ? <p className="text-xs text-gray-600 italic pl-2 pt-2">No matching items found</p> : (
                finalTransactions.map((t) => (
@@ -427,7 +480,10 @@ export default function Home() {
                    <div className="absolute -left-[21.5px] top-5 w-2 h-2 rounded-full bg-gray-700 group-hover:bg-emerald-500 transition-all"></div>
                    <div className="flex justify-between items-start">
                      <div className="flex items-center gap-3">
-                        <h3 className="text-lg font-bold">{formatIDR(t.amount)}</h3>
+                        <h3 className="text-lg font-bold">{formatMoney(toDisplay(t.amount, t.currency))}</h3>
+                        {(t.currency || "IDR") !== displayCurrency && (
+                          <span className="text-[11px] text-gray-500 font-medium">{formatIn(t.amount, t.currency || "IDR")}</span>
+                        )}
                         <span className="text-[10px] text-gray-500 font-medium tracking-wide">{formatTime(t.created_at)}</span>
                      </div>
                      <div className="flex gap-2">
@@ -445,12 +501,12 @@ export default function Home() {
                       <span className="bg-white/5 px-2 py-0.5 rounded text-[10px] text-gray-400 font-medium">{t.category}</span>
                       {(t.is_split === true && t.split_amount > 0) ? (
                         <span className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-all ${t.is_settled ? 'bg-gray-800 text-gray-600 border-gray-700 line-through' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/10'}`}>
-                          {t.owed_by} owes {formatIDR(t.split_amount)}
+                          {t.owed_by} owes {formatMoney(toDisplay(t.split_amount, t.currency))}
                         </span>
                       ) : null}
                       {(t.is_split === true && t.split_amount < 0) ? (
                         <span className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-all ${t.is_settled ? 'bg-gray-800 text-gray-600 border-gray-700 line-through' : 'bg-red-500/10 text-red-400 border-red-500/10'}`}>
-                          I owe {t.owed_by} {formatIDR(Math.abs(t.split_amount))}
+                          I owe {t.owed_by} {formatMoney(Math.abs(toDisplay(t.split_amount, t.currency)))}
                         </span>
                       ) : null}
                    </div>
