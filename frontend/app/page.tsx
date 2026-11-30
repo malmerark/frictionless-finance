@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useUser, UserButton, RedirectToSignIn } from "@clerk/nextjs"; 
 
 export default function Home() {
@@ -11,6 +11,7 @@ export default function Home() {
 
   const [transactions, setTransactions] = useState<any[]>([]);
   const [inputText, setInputText] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPeriod, setSelectedPeriod] = useState<string>("All Time");
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
@@ -106,6 +107,7 @@ export default function Home() {
         });
       }
       setInputText("");
+      if (window.matchMedia("(pointer: fine)").matches) inputRef.current?.focus();
       fetchData();
     } catch (e: any) { console.error("Save Failed: " + e.message); }
   };
@@ -458,7 +460,7 @@ export default function Home() {
           </div>
 
           <div className="flex gap-2">
-            <input type="text" value={inputText} onChange={(e) => setInputText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && handleAdd()} placeholder="e.g., owe 50k ayam geprek @salwa" className={`flex-1 min-w-0 bg-[#1a1a1a] border rounded-xl px-4 py-3 text-white placeholder-gray-500 focus:outline-none focus:ring-2 transition-all text-sm shadow-lg ${editingId ? 'border-emerald-500/50 focus:ring-emerald-500/50' : 'border-white/10 focus:ring-white/20'}`} />
+            <input ref={inputRef} type="text" value={inputText} onChange={(e) => setInputText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && handleAdd()} placeholder="e.g., owe 50k ayam geprek @salwa" className={`flex-1 min-w-0 bg-[#1a1a1a] border rounded-xl px-4 py-3 text-white placeholder-gray-500 focus:outline-none focus:ring-2 transition-all text-sm shadow-lg ${editingId ? 'border-emerald-500/50 focus:ring-emerald-500/50' : 'border-white/10 focus:ring-white/20'}`} />
             {editingId && (
               <button onClick={() => {setEditingId(null); setInputText("");}} className="bg-gray-800 text-gray-300 font-semibold px-4 py-3 rounded-xl hover:bg-gray-700 active:scale-95 transition-all text-sm shadow-lg">✕</button>
             )}
