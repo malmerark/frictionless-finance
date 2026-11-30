@@ -24,7 +24,7 @@ export default function Home() {
   const [categoriesToDelete, setCategoriesToDelete] = useState<string[]>([]);
   const [pendingDelete, setPendingDelete] = useState<any | null>(null);
   const [activeTab, setActiveTab] = useState<string>("All");
-  const [fxRate, setFxRate] = useState<{ rate: number; date: string; source: string } | null>(null);
+  const [fxRate, setFxRate] = useState<{ rates: { IDR: number }; date: string; source: string } | null>(null);
   const [tempManualRate, setTempManualRate] = useState("");
 
   const secureHeaders = {
@@ -188,8 +188,10 @@ export default function Home() {
     const cur = currency || "IDR";
     if (cur === displayCurrency) return amount;
     if (!fxRate) return amount;
-    if (cur === "CNY" && displayCurrency === "IDR") return Math.round(amount * fxRate.rate);
-    if (cur === "IDR" && displayCurrency === "CNY") return Math.round(amount / fxRate.rate);
+    const rate = fxRate.rates?.IDR;
+    if (!rate) return amount;
+    if (cur === "CNY" && displayCurrency === "IDR") return Math.round(amount * rate);
+    if (cur === "IDR" && displayCurrency === "CNY") return Math.round(amount / rate);
     return amount;
   };
   const formatIn = (num: number, currency: string) => currency === "CNY" ? `¥${num.toLocaleString("en-US")}` : `Rp ${num.toLocaleString("id-ID")}`;
@@ -417,7 +419,7 @@ export default function Home() {
               <h1 className="text-4xl font-bold tracking-tight">{formatMoney(actualTotal)}</h1>
               <p className="text-xs text-gray-500 mt-1 font-medium">Nominal Cash Flow: {formatMoney(nominalTotal)}</p>
               {activeTab === "All" && availableCurrencies.includes("CNY") && (
-                <p className="text-[11px] text-gray-500 mt-1 font-medium">{fxRate ? `1 CNY = ${formatIDR(fxRate.rate)} · ${fxRate.date} (${fxRate.source})` : "Exchange rate unavailable — converted amounts shown as entered."}</p>
+                <p className="text-[11px] text-gray-500 mt-1 font-medium">{fxRate && fxRate.rates && typeof fxRate.rates.IDR === "number" ? `1 CNY = ${formatIDR(fxRate.rates.IDR)} · ${fxRate.date} (${fxRate.source})` : "Exchange rate unavailable — converted amounts shown as entered."}</p>
               )}
             </div>
             <div className="pt-3 border-t border-white/5 flex gap-4">
