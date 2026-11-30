@@ -133,8 +133,13 @@ export default function Home() {
     if (t.is_split && t.split_amount < 0) parts.push("owe");
     const displayAmt = (t.amount >= 1000 && t.amount % 1000 === 0) ? `${t.amount / 1000}k` : t.amount.toString();
     parts.push(displayAmt);
-    if ((t.currency || "IDR") === "CNY") parts.push("cny");
+    const entryCurrency = t.currency || "IDR";
+    const defaultCurrency = budgetCaps.default_currency || "IDR";
+    if (entryCurrency !== defaultCurrency) parts.push(entryCurrency === "CNY" ? "cny" : "idr");
     parts.push(t.description);
+    const cat = categories.find((c) => c.label === t.category);
+    const catTag = (cat ? cat.name : (t.category || "").split(" ")[0]).toLowerCase();
+    if (catTag) parts.push(`#${catTag}`);
     if (t.is_split && t.owed_by) {
       if (t.split_amount < 0) parts.push(`@${t.owed_by}`);
       else {
