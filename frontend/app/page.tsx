@@ -10,14 +10,14 @@ export default function Home() {
   const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
   const CACHE_KEY = "ff-cache-v1";
-  const loadCache = () => {
+  const loadCache = (ledgerId?: string | null) => {
     try {
-      const raw = localStorage.getItem(CACHE_KEY);
+      const raw = localStorage.getItem(ledgerId ? `${CACHE_KEY}-${ledgerId}` : CACHE_KEY);
       return raw ? JSON.parse(raw) : null;
     } catch { return null; }
   };
-  const saveCache = (data: any) => {
-    try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ...data, savedAt: Date.now() })); } catch {}
+  const saveCache = (data: any, ledgerId?: string | null) => {
+    try { localStorage.setItem(ledgerId ? `${CACHE_KEY}-${ledgerId}` : CACHE_KEY, JSON.stringify({ ...data, savedAt: Date.now() })); } catch {}
   };
   const [transactions, setTransactions] = useState<any[]>(() => loadCache()?.transactions || []);
   const [isOffline, setIsOffline] = useState(false);
@@ -41,29 +41,45 @@ export default function Home() {
   const [activeTab, setActiveTab] = useState<string>("All");
   const [fxRate, setFxRate] = useState<{ rates: { IDR: number }; date: string; source: string } | null>(() => loadCache()?.fxRate || null);
   const [tempManualRate, setTempManualRate] = useState("");
+  const [ledgers, setLedgers] = useState<any[]>([]);
+  const [activeLedgerId, setActiveLedgerId] = useState<string | null>(null);
+  const [balances, setBalances] = useState<any | null>(null);
+  const [newLedgerName, setNewLedgerName] = useState("");
+  const [joinCode, setJoinCode] = useState("");
+  const [ledgerError, setLedgerError] = useState("");
+  const [copiedLedgerId, setCopiedLedgerId] = useState<string | null>(null);
+  const joinHandledRef = useRef<string | null>(null);
 
   const secureHeaders = {
     "Content-Type": "application/json",
     "x-user-id": user?.id || "",
   };
 
-  const fetchData = async () => {
+  const displayName = user?.firstName || user?.fullName || user?.id || "";
+
+  const fetchData = async (ledgerId?: string | null) => {
     if (!user) return;
+    const lid = ledgerId === undefined ? activeLedgerId : ledgerId;
     try {
-      const [txRes, setRes, catRes, fxRes] = await Promise.all([
-        fetch(`${API_URL}/api/transactions`, { headers: secureHeaders }),
+      const [txRes, setRes, catRes, fxRes, ledRes, balRes] = await Promise.all([
+        fetch(`${API_URL}/api/transactions${lid ? `?ledger_id=${lid}` : ""}`, { headers: secureHeaders }),
         fetch(`${API_URL}/api/settings`, { headers: secureHeaders }),
         fetch(`${API_URL}/api/categories`, { headers: secureHeaders }),
-        fetch(`${API_URL}/api/fx-rates`, { headers: secureHeaders })
+        fetch(`${API_URL}/api/fx-rates`, { headers: secureHeaders }),
+        fetch(`${API_URL}/api/ledgers`, { headers: secureHeaders }),
+        lid ? fetch(`${API_URL}/api/ledgers/${lid}/balances`, { headers: secureHeaders }) : Promise.resolve(null)
       ]);
-      const prev = loadCache() || {};
+      const prev = loadCache(lid) || {};
       const next: any = { ...prev };
       if (txRes.ok) { const tx = await txRes.json(); setTransactions(tx); next.transactions = tx; }
       if (setRes.ok) { const settings = await setRes.json(); setBudgetCaps(settings); setTempCaps(settings); next.budgetCaps = settings; }
       if (catRes.ok) { const cats = await catRes.json(); setCategories(cats); setTempCategories(cats); next.categories = cats; }
       if (fxRes.ok) { const fx = await fxRes.json(); setFxRate(fx); next.fxRate = fx; }
+      if (ledRes.ok) { const l = await ledRes.json(); setLedgers(l); }
+      if (lid) { if (balRes && balRes.ok) setBalances(await balRes.json()); else setBalances(null); }
+      else setBalances(null);
       if (txRes.ok) {
-        saveCache(next);
+        saveCache(next, lid);
         setLastSyncedAt(Date.now());
         setIsOffline(false);
         setSaveError("");
@@ -81,6 +97,16 @@ export default function Home() {
   };
 
   useEffect(() => { if (user) fetchData(); }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("join");
+    if (code && joinHandledRef.current !== code) {
+      joinHandledRef.current = code;
+      joinLedger(code, true);
+    }
+  }, [user]);
 
   useEffect(() => () => { if (retryTimer.current) window.clearTimeout(retryTimer.current); }, []);
 
@@ -122,13 +148,13 @@ export default function Home() {
       if (editingId) {
         await fetch(`${API_URL}/api/transactions/${editingId}`, {
           method: "PUT", headers: secureHeaders,
-          body: JSON.stringify({ text: inputText }),
+          body: JSON.stringify({ text: inputText, ...(activeLedgerId ? { ledger_id: activeLedgerId } : {}) }),
         });
         setEditingId(null);
       } else {
         await fetch(`${API_URL}/api/add`, {
           method: "POST", headers: secureHeaders,
-          body: JSON.stringify({ text: inputText }),
+          body: JSON.stringify({ text: inputText, ...(activeLedgerId ? { ledger_id: activeLedgerId } : {}) }),
         });
       }
       setInputText("");
@@ -179,6 +205,81 @@ export default function Home() {
     setEditingId(t.id);
   };
 
+  const switchLedger = (id: string | null) => {
+    setActiveLedgerId(id);
+    setActiveTab("All");
+    setSelectedPeriod("All Time");
+    setEditingId(null);
+    setInputText("");
+    fetchData(id);
+  };
+
+  const joinLedger = async (code: string, fromLink = false) => {
+    const clean = code.trim();
+    if (!clean) return;
+    try {
+      const res = await fetch(`${API_URL}/api/ledgers/join`, {
+        method: "POST", headers: secureHeaders,
+        body: JSON.stringify({ code: clean, display_name: displayName }),
+      });
+      if (!res.ok) throw new Error("Join failed: " + res.status);
+      const ledger = await res.json();
+      setLedgers((prev) => [...prev.filter((l: any) => l.id !== ledger.id), ledger]);
+      setLedgerError("");
+      setJoinCode("");
+      setActiveLedgerId(ledger.id);
+      if (fromLink) window.history.replaceState({}, "", window.location.pathname);
+      fetchData(ledger.id);
+    } catch (e: any) { console.error("Join Failed: " + e.message); setLedgerError("Couldn't join that ledger — check the code and try again."); }
+  };
+
+  const createLedger = async () => {
+    const name = newLedgerName.trim();
+    if (!name) return;
+    try {
+      const res = await fetch(`${API_URL}/api/ledgers`, {
+        method: "POST", headers: secureHeaders,
+        body: JSON.stringify({ name, display_name: displayName }),
+      });
+      if (!res.ok) throw new Error("Create failed: " + res.status);
+      const ledger = await res.json();
+      setLedgers((prev) => [...prev.filter((l: any) => l.id !== ledger.id), ledger]);
+      setLedgerError("");
+      setNewLedgerName("");
+      setActiveLedgerId(ledger.id);
+      fetchData(ledger.id);
+    } catch (e: any) { console.error("Create Ledger Failed: " + e.message); setLedgerError("Couldn't create that ledger — check your connection and try again."); }
+  };
+
+  const leaveLedger = async (id: string) => {
+    try {
+      const res = await fetch(`${API_URL}/api/ledgers/${id}/leave`, { method: "DELETE", headers: secureHeaders });
+      if (!res.ok) throw new Error("Leave failed: " + res.status);
+      setLedgers((prev) => prev.filter((l: any) => l.id !== id));
+      if (activeLedgerId === id) { setActiveLedgerId(null); fetchData(null); }
+      else fetchData();
+    } catch (e: any) { console.error("Leave Failed: " + e.message); setLedgerError("Couldn't leave that ledger — check your connection and try again."); }
+  };
+
+  const copyInvite = (l: any) => {
+    const link = l.invite_link || `${window.location.origin}/?join=${l.invite_code}`;
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(link).then(() => {
+        setCopiedLedgerId(l.id);
+        window.setTimeout(() => setCopiedLedgerId((cur) => (cur === l.id ? null : cur)), 2000);
+      }).catch(() => {});
+    }
+  };
+
+  const handleSettleUp = async () => {
+    if (!activeLedgerId) return;
+    try {
+      const res = await fetch(`${API_URL}/api/ledgers/${activeLedgerId}/settle`, { method: "POST", headers: secureHeaders });
+      if (!res.ok) throw new Error("Settle failed: " + res.status);
+      fetchData(activeLedgerId);
+    } catch (e: any) { console.error("Settle Up Failed: " + e.message); setSaveError("Couldn't settle up — check your connection and try again."); }
+  };
+
   const handleMenuAction = (action: () => void) => {
     action();
     if (window.innerWidth < 768) setIsSidebarOpen(false);
@@ -215,6 +316,13 @@ export default function Home() {
            `${d.toLocaleString('en-US', { month: 'long' })} ${d.getDate()}, ${d.getFullYear()}` === selectedPeriod;
   });
 
+  const activeLedger = ledgers.find((l: any) => l.id === activeLedgerId) || null;
+  const memberName = (userId: string) => {
+    if (userId === user?.id) return "you";
+    const m = activeLedger?.members?.find((mm: any) => mm.user_id === userId);
+    return m ? m.display_name : "someone";
+  };
+
   const availableCurrencies = Array.from(new Set(transactions.map((t) => t.currency || "IDR")));
   const displayCurrency = activeTab === "All" ? (budgetCaps.default_currency || "IDR") : activeTab;
   const toDisplay = (amount: number, currency?: string) => {
@@ -241,6 +349,7 @@ export default function Home() {
   const spentByCategory: Record<string, number> = {};
 
   tabFilteredTransactions.forEach(t => {
+    if ((t.category || "").startsWith("Settle up")) return;
     const dispAmount = toDisplay(t.amount, t.currency);
     const dispSplit = toDisplay(t.split_amount, t.currency);
     let actualCost = dispAmount; let nominalCost = dispAmount;
@@ -353,6 +462,27 @@ export default function Home() {
                       </div>
                       <button onClick={handleAddCategory} className="mt-3 w-full border border-dashed border-white/20 rounded-xl py-2 text-sm text-gray-300 hover:bg-white/5 transition-all">+ Add Category</button>
                     </div>
+                    <div className="pt-2 border-t border-white/5">
+                      <p className="text-xs text-gray-400 font-medium ml-1 mb-2">Shared ledgers</p>
+                      <div className="space-y-2">
+                        {ledgers.length === 0 && <p className="text-[11px] text-gray-500 ml-1">No shared ledgers yet — create one below and send the invite link to a friend.</p>}
+                        {ledgers.map((l: any) => (
+                          <div key={l.id} className="bg-[#1a1a1a] border border-white/10 rounded-xl p-3 space-y-1">
+                            <div className="flex justify-between items-center gap-2">
+                              <p className="text-sm font-bold truncate">{l.name}</p>
+                              <button onClick={() => leaveLedger(l.id)} className="text-[11px] text-gray-500 hover:text-red-400 shrink-0">Leave</button>
+                            </div>
+                            <p className="text-[11px] text-gray-500">{(l.members || []).map((m: any) => m.display_name).join(", ")}</p>
+                            <button onClick={() => copyInvite(l)} className="text-[11px] text-emerald-400 hover:text-emerald-300 font-medium">{copiedLedgerId === l.id ? "Link copied ✓" : "Copy invite link"}</button>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="flex gap-2 mt-3">
+                        <input type="text" value={newLedgerName} onChange={(e) => setNewLedgerName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && createLedger()} placeholder="New ledger name, e.g. Almer & Salwa" className="flex-1 min-w-0 bg-[#1a1a1a] border border-white/10 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                        <button onClick={createLedger} className="bg-emerald-500 text-white font-bold px-4 py-2 rounded-lg text-sm hover:bg-emerald-600 active:scale-95 transition-all shrink-0">Create</button>
+                      </div>
+                      {ledgerError && <p className="text-[11px] text-red-400 mt-2">{ledgerError}</p>}
+                    </div>
                     {pendingDelete && (
                       <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-4 space-y-2">
                         <p className="text-sm font-bold text-red-400">Delete “{pendingDelete.name || "this category"}”?</p>
@@ -410,6 +540,22 @@ export default function Home() {
               </button>
             </div>
 
+            <div className="space-y-2 border-b border-white/5 pb-4">
+              <p className="text-[10px] font-bold text-gray-600 tracking-widest uppercase pl-3">Ledgers</p>
+              <button onClick={() => handleMenuAction(() => switchLedger(null))} className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition-all ${!activeLedgerId ? "bg-emerald-500/10 text-emerald-400" : "text-gray-400 hover:bg-white/5 hover:text-white"}`}>My ledger</button>
+              {ledgers.map((l: any) => (
+                <button key={l.id} onClick={() => handleMenuAction(() => switchLedger(l.id))} className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-all ${activeLedgerId === l.id ? "bg-emerald-500/10 text-emerald-400" : "text-gray-400 hover:bg-white/5 hover:text-white"}`}>
+                  <span className="block font-medium">{l.name}</span>
+                  <span className="block text-[10px] text-gray-500 truncate">{(l.members || []).map((m: any) => m.display_name).join(", ")}</span>
+                </button>
+              ))}
+              <div className="flex gap-2 pt-1">
+                <input type="text" value={joinCode} onChange={(e) => setJoinCode(e.target.value)} onKeyDown={(e) => e.key === "Enter" && joinLedger(joinCode)} placeholder="Paste invite code" className="flex-1 min-w-0 bg-[#1a1a1a] border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                <button onClick={() => joinLedger(joinCode)} className="bg-emerald-500 text-white font-bold px-3 py-2 rounded-lg text-xs hover:bg-emerald-600 active:scale-95 transition-all shrink-0">Join</button>
+              </div>
+              {ledgerError && <p className="text-[11px] text-red-400 px-1">{ledgerError}</p>}
+            </div>
+
             <button onClick={() => handleMenuAction(() => setSelectedPeriod("All Time"))} className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition-all ${selectedPeriod === "All Time" ? "bg-emerald-500/10 text-emerald-400" : "text-gray-400 hover:bg-white/5 hover:text-white"}`}>All Time</button>
             {sortedYears.map(year => (
               <div key={year} className="space-y-2">
@@ -442,6 +588,25 @@ export default function Home() {
           {isOffline && (
             <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 text-xs text-amber-300 font-medium">
               You're offline — showing data from {lastSyncedAt ? new Date(lastSyncedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "before"} · retrying automatically
+            </div>
+          )}
+          {activeLedger && balances && (
+            <div className="bg-[#1a1a1a] rounded-2xl p-5 shadow-lg border border-white/5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-gray-400 tracking-widest uppercase mb-1">{activeLedger.name}</p>
+                {balances.pair ? (
+                  <p className="text-base font-bold leading-snug">
+                    {balances.pair.debtor_id === user?.id
+                      ? `You owe ${balances.pair.creditor_name} ${formatMoney(toDisplay(balances.pair.amount, "IDR"))}`
+                      : `${balances.pair.debtor_name} owes you ${formatMoney(toDisplay(balances.pair.amount, "IDR"))}`}
+                  </p>
+                ) : (
+                  <p className="text-base font-bold text-emerald-400 leading-snug">All settled up 🎉</p>
+                )}
+              </div>
+              {balances.pair && balances.pair.debtor_id === user?.id && (
+                <button onClick={handleSettleUp} className="bg-emerald-500 text-white font-bold px-4 py-2.5 rounded-xl text-sm hover:bg-emerald-600 active:scale-95 transition-all shrink-0">Settle up</button>
+              )}
             </div>
           )}
           <div className="flex items-center justify-between">
@@ -534,13 +699,20 @@ export default function Home() {
                            {t.is_settled ? '✅' : '✔️'}
                          </button>
                        ) : null}
-                       <button onClick={() => handleEditClick(t)} className="text-gray-600 hover:text-blue-400 hover:scale-110 transition-all text-sm">✏️</button>
-                       <button onClick={() => handleDelete(t.id)} className="text-gray-600 hover:text-red-500 hover:scale-110 transition-all text-sm">🗑️</button>
+                       {(!activeLedgerId || !t.user_id || t.user_id === user?.id) && (
+                         <>
+                           <button onClick={() => handleEditClick(t)} className="text-gray-600 hover:text-blue-400 hover:scale-110 transition-all text-sm">✏️</button>
+                           <button onClick={() => handleDelete(t.id)} className="text-gray-600 hover:text-red-500 hover:scale-110 transition-all text-sm">🗑️</button>
+                         </>
+                       )}
                      </div>
                    </div>
                    <p className={`text-sm capitalize transition-all ${t.is_settled ? 'text-gray-600 line-through' : 'text-gray-400'}`}>{t.description}</p>
                    <div className="flex flex-wrap gap-2 mt-1">
                       <span className="bg-white/5 px-2 py-0.5 rounded text-[10px] text-gray-400 font-medium">{t.category}</span>
+                      {activeLedgerId && t.user_id && (
+                        <span className="px-2 py-0.5 rounded text-[10px] text-gray-500 font-medium">paid by {memberName(t.user_id)}</span>
+                      )}
                       {(t.is_split === true && t.split_amount > 0) ? (
                         <span className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-all ${t.is_settled ? 'bg-gray-800 text-gray-600 border-gray-700 line-through' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/10'}`}>
                           {t.owed_by} owes {formatMoney(toDisplay(t.split_amount, t.currency))}
