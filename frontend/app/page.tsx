@@ -17,8 +17,12 @@ export default function Home() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [budgetCaps, setBudgetCaps] = useState({ total_limit: 2500000, food_limit: 1920000, fuel_limit: 168000, maint_limit: 412000 });
+  const [categories, setCategories] = useState<any[]>([]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [tempCaps, setTempCaps] = useState(budgetCaps);
+  const [tempCategories, setTempCategories] = useState<any[]>([]);
+  const [categoriesToDelete, setCategoriesToDelete] = useState<string[]>([]);
+  const [pendingDelete, setPendingDelete] = useState<any | null>(null);
 
   const secureHeaders = {
     "Content-Type": "application/json",
@@ -28,15 +32,21 @@ export default function Home() {
   const fetchData = async () => {
     if (!user) return;
     try {
-      const [txRes, setRes] = await Promise.all([
+      const [txRes, setRes, catRes] = await Promise.all([
         fetch(`${API_URL}/api/transactions`, { headers: secureHeaders }),
-        fetch(`${API_URL}/api/settings`, { headers: secureHeaders })
+        fetch(`${API_URL}/api/settings`, { headers: secureHeaders }),
+        fetch(`${API_URL}/api/categories`, { headers: secureHeaders })
       ]);
       if (txRes.ok) setTransactions(await txRes.json());
       if (setRes.ok) {
         const settings = await setRes.json();
         setBudgetCaps(settings);
         setTempCaps(settings);
+      }
+      if (catRes.ok) {
+        const cats = await catRes.json();
+        setCategories(cats);
+        setTempCategories(cats);
       }
     } catch (error: any) { console.error("Network Failed: " + error.message); }
   };
@@ -47,12 +57,33 @@ export default function Home() {
     try {
       await fetch(`${API_URL}/api/settings`, {
         method: "PUT", headers: secureHeaders,
-        body: JSON.stringify(tempCaps),
+        body: JSON.stringify({ total_limit: tempCaps.total_limit }),
       });
+      for (const id of categoriesToDelete) {
+        await fetch(`${API_URL}/api/categories/${id}`, { method: "DELETE", headers: secureHeaders });
+      }
+      for (const cat of tempCategories) {
+        if (!cat.name.trim()) continue;
+        const body = { name: cat.name.trim(), icon: cat.icon || "", keywords: cat.keywords || "", budget_limit: Number(cat.budget_limit) || 0 };
+        if (String(cat.id).startsWith("new-")) {
+          await fetch(`${API_URL}/api/categories`, { method: "POST", headers: secureHeaders, body: JSON.stringify(body) });
+        } else {
+          await fetch(`${API_URL}/api/categories/${cat.id}`, { method: "PUT", headers: secureHeaders, body: JSON.stringify(body) });
+        }
+      }
+      setCategoriesToDelete([]);
+      setPendingDelete(null);
       setBudgetCaps(tempCaps);
       setIsSettingsOpen(false);
+      fetchData();
     } catch (e: any) { console.error("Settings Save Failed: " + e.message); }
   };
+
+  const handleAddCategory = () => {
+    setTempCategories([...tempCategories, { id: `new-${Date.now()}`, name: "", icon: "🏷️", keywords: "", budget_limit: 0, is_default: false, label: "" }]);
+  };
+
+  const countTransactionsInCategory = (label: string) => transactions.filter((t) => t.category === label).length;
 
   const handleAdd = async () => {
     if (!inputText.trim()) return;
@@ -151,7 +182,8 @@ export default function Home() {
     (t.owed_by && t.owed_by.toLowerCase().includes(searchQuery.toLowerCase()))
   );
 
-  let actualTotal = 0; let nominalTotal = 0; let foodSpent = 0; let fuelSpent = 0; let maintSpent = 0;
+  let actualTotal = 0; let nominalTotal = 0;
+  const spentByCategory: Record<string, number> = {};
 
   timeFilteredTransactions.forEach(t => {
     let actualCost = t.amount; let nominalCost = t.amount;
@@ -165,9 +197,7 @@ export default function Home() {
       }
     }
     actualTotal += actualCost; nominalTotal += nominalCost;
-    if (t.category.includes("Food")) foodSpent += actualCost;
-    if (t.category.includes("Fuel")) fuelSpent += actualCost;
-    if (t.category.includes("Maintenance")) maintSpent += actualCost;
+    spentByCategory[t.category] = (spentByCategory[t.category] || 0) + actualCost;
   });
 
   const owedToMeDict: { [key: string]: number } = {};
@@ -193,44 +223,73 @@ export default function Home() {
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
           <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 w-full max-w-md shadow-2xl">
             <h2 className="text-xl font-bold tracking-tight text-white flex justify-between mb-6">
-              Budget Caps
-              <button onClick={() => { setIsSettingsOpen(false); setTempCaps(budgetCaps); }} className="text-gray-500 hover:text-white transition-colors">✕</button>
+              Budget & Categories
+              <button onClick={() => { setIsSettingsOpen(false); setTempCaps(budgetCaps); setTempCategories(categories); setCategoriesToDelete([]); setPendingDelete(null); }} className="text-gray-500 hover:text-white transition-colors">✕</button>
             </h2>
             
             {(() => {
-              const subTotal = tempCaps.food_limit + tempCaps.fuel_limit + tempCaps.maint_limit;
+              const subTotal = tempCategories.reduce((s: number, c: any) => s + (Number(c.budget_limit) || 0), 0);
               const remaining = tempCaps.total_limit - subTotal;
               const isOverBudget = subTotal > tempCaps.total_limit;
               
               return (
                 <>
                   <div className="space-y-4">
-                    {[
-                      { label: "Total Stipend Limit", key: "total_limit" },
-                      { label: "🍔 Food & Social", key: "food_limit" },
-                      { label: "🏍️ Fuel & Transport", key: "fuel_limit" },
-                      { label: "⚙️ Subs & Maintenance", key: "maint_limit" }
-                    ].map((item) => (
-                      <div key={item.key} className="space-y-1">
-                        <label className="text-xs text-gray-400 font-medium ml-1">{item.label}</label>
-                        <input 
-                          type="text" 
-                          inputMode="numeric"
-                          value={tempCaps[item.key as keyof typeof tempCaps] === 0 ? "" : tempCaps[item.key as keyof typeof tempCaps].toLocaleString("id-ID")} 
-                          placeholder="0"
-                          onChange={(e) => {
-                            const rawValue = e.target.value.replace(/\D/g, "");
-                            setTempCaps({...tempCaps, [item.key]: rawValue === "" ? 0 : Number(rawValue)});
-                          }}
-                          className="w-full bg-[#1a1a1a] border border-white/10 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition-all text-sm"
-                        />
-                        {item.key === "total_limit" && (
-                          <p className={`text-[10px] ml-2 font-medium ${remaining < 0 ? 'text-red-500' : 'text-gray-500'}`}>
-                            {remaining < 0 ? 'Over budget by ' : 'Unallocated: '} {formatIDR(Math.abs(remaining))}
-                          </p>
-                        )}
+                    <div className="space-y-1">
+                      <label className="text-xs text-gray-400 font-medium ml-1">Total Stipend Limit</label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={tempCaps.total_limit === 0 ? "" : tempCaps.total_limit.toLocaleString("id-ID")}
+                        placeholder="0"
+                        onChange={(e) => {
+                          const rawValue = e.target.value.replace(/\D/g, "");
+                          setTempCaps({...tempCaps, total_limit: rawValue === "" ? 0 : Number(rawValue)});
+                        }}
+                        className="w-full bg-[#1a1a1a] border border-white/10 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition-all text-sm"
+                      />
+                      <p className={`text-[10px] ml-2 font-medium ${remaining < 0 ? 'text-red-500' : 'text-gray-500'}`}>
+                        {remaining < 0 ? 'Over budget by ' : 'Unallocated: '} {formatIDR(Math.abs(remaining))}
+                      </p>
+                    </div>
+                    <div className="pt-2 border-t border-white/5">
+                      <p className="text-xs text-gray-400 font-medium ml-1 mb-2">Categories</p>
+                      <div className="space-y-3">
+                        {tempCategories.map((cat) => (
+                          <div key={cat.id} className="bg-[#1a1a1a] border border-white/10 rounded-xl p-3 space-y-2">
+                            <div className="flex gap-2">
+                              <input type="text" value={cat.icon || ""} placeholder="🍔" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, icon: e.target.value} : c))} className="w-12 bg-[#111111] border border-white/10 rounded-lg px-2 py-2 text-center text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                              <input type="text" value={cat.name} placeholder="Category name" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, name: e.target.value} : c))} className="flex-1 bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                              {!cat.is_default && (
+                                <button onClick={() => setPendingDelete(cat)} className="text-gray-500 hover:text-red-500 px-1 text-sm">🗑️</button>
+                              )}
+                            </div>
+                            <input type="text" value={cat.keywords || ""} placeholder="Keywords, comma separated (e.g. soto, ayam)" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, keywords: e.target.value} : c))} className="w-full bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                            <div className="flex items-center gap-2">
+                              <label className="text-[10px] text-gray-500">Monthly limit</label>
+                              <input type="text" inputMode="numeric" value={Number(cat.budget_limit) === 0 ? "" : Number(cat.budget_limit).toLocaleString("id-ID")} placeholder="0" onChange={(e) => { const rawValue = e.target.value.replace(/\D/g, ""); setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, budget_limit: rawValue === "" ? 0 : Number(rawValue)} : c)); }} className="flex-1 bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                              {cat.is_default && <span className="text-[10px] text-gray-500">Default</span>}
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                      <button onClick={handleAddCategory} className="mt-3 w-full border border-dashed border-white/20 rounded-xl py-2 text-sm text-gray-300 hover:bg-white/5 transition-all">+ Add Category</button>
+                    </div>
+                    {pendingDelete && (
+                      <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-4 space-y-2">
+                        <p className="text-sm font-bold text-red-400">Delete “{pendingDelete.name || "this category"}”?</p>
+                        <p className="text-xs text-gray-300">
+                          {countTransactionsInCategory(pendingDelete.label) > 0
+                            ? `${countTransactionsInCategory(pendingDelete.label)} spending ${countTransactionsInCategory(pendingDelete.label) === 1 ? "entry" : "entries"} tagged with this category will be moved to your default category (Maintenance) — their amounts and history stay, only the label changes. New spending will no longer match this category's keywords.`
+                            : "No spending is tagged with this category yet, so nothing will be moved. New spending will no longer match this category's keywords."}
+                          {" "}You can still go through with it — this takes effect when you press Save Changes.
+                        </p>
+                        <div className="flex gap-2">
+                          <button onClick={() => { if (!String(pendingDelete.id).startsWith("new-")) setCategoriesToDelete([...categoriesToDelete, pendingDelete.id]); setTempCategories(tempCategories.filter((c) => c.id !== pendingDelete.id)); setPendingDelete(null); }} className="flex-1 bg-red-500 text-white font-bold py-2 rounded-lg text-sm hover:bg-red-600 transition-all">Delete anyway</button>
+                          <button onClick={() => setPendingDelete(null)} className="flex-1 bg-gray-800 text-gray-200 font-bold py-2 rounded-lg text-sm hover:bg-gray-700 transition-all">Keep it</button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   
                   <div className="space-y-3 mt-6">
@@ -267,8 +326,8 @@ export default function Home() {
           
           <div className="flex-1 overflow-y-auto p-4 space-y-6">
             <div className="space-y-2 border-b border-white/5 pb-4">
-              <button onClick={() => handleMenuAction(() => setIsSettingsOpen(true))} className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium text-gray-400 hover:bg-white/5 hover:text-white transition-all">
-                <span>⚙️</span> Manage Budget Caps
+              <button onClick={() => handleMenuAction(() => { setTempCategories(categories); setCategoriesToDelete([]); setPendingDelete(null); setIsSettingsOpen(true); })} className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium text-gray-400 hover:bg-white/5 hover:text-white transition-all">
+                <span>⚙️</span> Manage Budget & Categories
               </button>
             </div>
 
@@ -332,9 +391,15 @@ export default function Home() {
             <h3 className="text-sm font-bold tracking-wide text-gray-300">Allowance Burn Velocity</h3>
             <div className="space-y-1.5"><div className="flex justify-between text-xs font-medium"><span className="text-gray-300 font-bold">Total Stipend Limit</span><span className="text-gray-400">{formatIDR(actualTotal)} / {formatIDR(budgetCaps.total_limit)}</span></div><div className="w-full bg-white/10 h-2.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-500 ${getBarColor(actualTotal, budgetCaps.total_limit)}`} style={{ width: `${Math.min((actualTotal / budgetCaps.total_limit) * 100, 100)}%` }}></div></div></div>
             <div className="pt-2 border-t border-white/5 space-y-3">
-              <div className="space-y-1"><div className="flex justify-between text-[11px]"><span className="text-gray-400">🍔 Food & Social</span><span className="text-gray-500">{formatIDR(foodSpent)} / {formatIDR(budgetCaps.food_limit)}</span></div><div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-300 ${getBarColor(foodSpent, budgetCaps.food_limit)}`} style={{ width: `${Math.min((foodSpent / budgetCaps.food_limit) * 100, 100)}%` }}></div></div></div>
-              <div className="space-y-1"><div className="flex justify-between text-[11px]"><span className="text-gray-400">🏍️ Fuel & Transport</span><span className="text-gray-500">{formatIDR(fuelSpent)} / {formatIDR(budgetCaps.fuel_limit)}</span></div><div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-300 ${getBarColor(fuelSpent, budgetCaps.fuel_limit)}`} style={{ width: `${Math.min((fuelSpent / budgetCaps.fuel_limit) * 100, 100)}%` }}></div></div></div>
-              <div className="space-y-1"><div className="flex justify-between text-[11px]"><span className="text-gray-400">⚙️ Subs & Maintenance</span><span className="text-gray-500">{formatIDR(maintSpent)} / {formatIDR(budgetCaps.maint_limit)}</span></div><div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-300 ${getBarColor(maintSpent, budgetCaps.maint_limit)}`} style={{ width: `${Math.min((maintSpent / budgetCaps.maint_limit) * 100, 100)}%` }}></div></div></div>
+              {categories.map((cat) => {
+                const spent = spentByCategory[cat.label] || 0;
+                const cap = Number(cat.budget_limit) || 0;
+                const barColor = cap > 0 ? getBarColor(spent, cap) : "bg-gray-500";
+                const widthPct = cap > 0 ? Math.min((spent / cap) * 100, 100) : 0;
+                return (
+                  <div key={cat.id} className="space-y-1"><div className="flex justify-between text-[11px]"><span className="text-gray-400">{cat.icon} {cat.name}</span><span className="text-gray-500">{formatIDR(spent)} / {formatIDR(cap)}</span></div><div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden"><div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: `${widthPct}%` }}></div></div></div>
+                );
+              })}
             </div>
           </div>
 
