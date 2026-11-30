@@ -230,7 +230,11 @@ class CategoryUpdate(BaseModel):
 def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     text = data.text.lower()
     i_owe = text.startswith("owe ")
-    explicit_currency = "CNY" if ("¥" in text or "cny" in text or "rmb" in text) else None
+    explicit_currency = None
+    if "¥" in text or "cny" in text or "rmb" in text:
+        explicit_currency = "CNY"
+    elif re.search(r'\b(idr|rp)\b', text) or re.search(r'\d\s*(idr|rp)\b', text):
+        explicit_currency = "IDR"
 
     match = re.search(r'(\d+)\s*k?', text)
     if not match:
@@ -259,7 +263,7 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     if i_owe: desc = desc.replace('owe', '', 1).strip()
     if person_match: desc = desc.replace(person_match.group(0), '').strip()
     desc = re.sub(r'#\w+', '', desc).strip()
-    desc = re.sub(r'¥|\bcny\b|\brmb\b', '', desc).strip()
+    desc = re.sub(r'¥|\bcny\b|\brmb\b|\bidr\b|\brp\b', '', desc).strip()
 
     if not desc: desc = "General Expense"
 
@@ -294,7 +298,11 @@ def get_transactions(x_user_id: str = Header(...)):
 def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: str = Header(...)):
     text = data.text.lower()
     i_owe = text.startswith("owe ")
-    explicit_currency = "CNY" if ("¥" in text or "cny" in text or "rmb" in text) else None
+    explicit_currency = None
+    if "¥" in text or "cny" in text or "rmb" in text:
+        explicit_currency = "CNY"
+    elif re.search(r'\b(idr|rp)\b', text) or re.search(r'\d\s*(idr|rp)\b', text):
+        explicit_currency = "IDR"
 
     match = re.search(r'(\d+)\s*k?', text)
     if not match:
@@ -323,15 +331,13 @@ def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: s
     if i_owe: desc = desc.replace('owe', '', 1).strip()
     if person_match: desc = desc.replace(person_match.group(0), '').strip()
     desc = re.sub(r'#\w+', '', desc).strip()
-    desc = re.sub(r'¥|\bcny\b|\brmb\b', '', desc).strip()
+    desc = re.sub(r'¥|\bcny\b|\brmb\b|\bidr\b|\brp\b', '', desc).strip()
     if not desc: desc = "General Expense"
 
     db = get_db()
     category = categorize(text, desc, get_categories(db, x_user_id))
     cursor = db.cursor()
-    cursor.execute("SELECT currency FROM transactions WHERE id = %s AND user_id = %s", (transaction_id, x_user_id))
-    existing = cursor.fetchone()
-    currency = explicit_currency or (existing[0] if existing and existing[0] else "IDR")
+    currency = explicit_currency or get_default_currency(db, x_user_id)
     cursor.execute("""
         UPDATE transactions 
         SET amount = %s, description = %s, category = %s, is_split = %s, split_amount = %s, owed_by = %s, currency = %s
