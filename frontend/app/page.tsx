@@ -220,8 +220,9 @@ export default function Home() {
     <div className="flex h-screen bg-[#0a0a0a] text-white font-sans overflow-hidden">
       
       {isSettingsOpen && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-          <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 w-full max-w-md shadow-2xl">
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] overflow-y-auto">
+          <div className="flex min-h-full items-center justify-center p-3 sm:p-4">
+          <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 w-full max-w-md shadow-2xl min-w-0">
             <h2 className="text-xl font-bold tracking-tight text-white flex justify-between mb-6">
               Budget & Categories
               <button onClick={() => { setIsSettingsOpen(false); setTempCaps(budgetCaps); setTempCategories(categories); setCategoriesToDelete([]); setPendingDelete(null); }} className="text-gray-500 hover:text-white transition-colors">✕</button>
@@ -258,16 +259,16 @@ export default function Home() {
                         {tempCategories.map((cat) => (
                           <div key={cat.id} className="bg-[#1a1a1a] border border-white/10 rounded-xl p-3 space-y-2">
                             <div className="flex gap-2">
-                              <input type="text" value={cat.icon || ""} placeholder="🍔" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, icon: e.target.value} : c))} className="w-12 bg-[#111111] border border-white/10 rounded-lg px-2 py-2 text-center text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
-                              <input type="text" value={cat.name} placeholder="Category name" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, name: e.target.value} : c))} className="flex-1 bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                              <input type="text" value={cat.icon || ""} placeholder="🍔" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, icon: e.target.value} : c))} className="w-12 shrink-0 bg-[#111111] border border-white/10 rounded-lg px-2 py-2 text-center text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                              <input type="text" value={cat.name} placeholder="Category name" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, name: e.target.value} : c))} className="flex-1 min-w-0 bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
                               {!cat.is_default && (
-                                <button onClick={() => setPendingDelete(cat)} className="text-gray-500 hover:text-red-500 px-1 text-sm">🗑️</button>
+                                <button onClick={() => setPendingDelete(cat)} className="text-gray-500 hover:text-red-500 px-1 text-sm shrink-0">🗑️</button>
                               )}
                             </div>
-                            <input type="text" value={cat.keywords || ""} placeholder="Keywords, comma separated (e.g. soto, ayam)" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, keywords: e.target.value} : c))} className="w-full bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                            <input type="text" value={cat.keywords || ""} placeholder="Keywords, comma separated (e.g. soto, ayam)" onChange={(e) => setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, keywords: e.target.value} : c))} className="w-full min-w-0 bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
                             <div className="flex items-center gap-2">
-                              <label className="text-[10px] text-gray-500">Monthly limit</label>
-                              <input type="text" inputMode="numeric" value={Number(cat.budget_limit) === 0 ? "" : Number(cat.budget_limit).toLocaleString("id-ID")} placeholder="0" onChange={(e) => { const rawValue = e.target.value.replace(/\D/g, ""); setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, budget_limit: rawValue === "" ? 0 : Number(rawValue)} : c)); }} className="flex-1 bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
+                              <label className="text-[10px] text-gray-500 shrink-0 whitespace-nowrap">Monthly limit</label>
+                              <input type="text" inputMode="numeric" value={Number(cat.budget_limit) === 0 ? "" : Number(cat.budget_limit).toLocaleString("id-ID")} placeholder="0" onChange={(e) => { const rawValue = e.target.value.replace(/\D/g, ""); setTempCategories(tempCategories.map((c) => c.id === cat.id ? {...c, budget_limit: rawValue === "" ? 0 : Number(rawValue)} : c)); }} className="flex-1 min-w-0 bg-[#111111] border border-white/10 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/50" />
                               {cat.is_default && <span className="text-[10px] text-gray-500">Default</span>}
                             </div>
                           </div>
@@ -309,6 +310,7 @@ export default function Home() {
                 </>
               );
             })()}
+          </div>
           </div>
         </div>
       )}
@@ -374,12 +376,12 @@ export default function Home() {
               <p className="text-xs text-gray-500 mt-1 font-medium">Nominal Cash Flow: {formatIDR(nominalTotal)}</p>
             </div>
             <div className="pt-3 border-t border-white/5 flex gap-4">
-              <div className="flex-1 bg-white/5 p-3 rounded-xl border border-emerald-500/10">
+              <div className="flex-1 min-w-0 bg-white/5 p-3 rounded-xl border border-emerald-500/10">
                 <p className="text-[10px] font-semibold text-emerald-500 tracking-widest uppercase mb-1">Owed To Me</p>
                 <h2 className="text-lg font-bold text-white mb-2">{formatIDR(totalOwedToMe)}</h2>
                 <div className="text-xs text-gray-400 space-y-1">{Object.entries(owedToMeDict).map(([name, amt]) => (<div key={name} className="flex justify-between"><span>{name}</span> <span className="text-white">{formatIDR(amt)}</span></div>))}</div>
               </div>
-              <div className="flex-1 bg-white/5 p-3 rounded-xl border border-red-500/10">
+              <div className="flex-1 min-w-0 bg-white/5 p-3 rounded-xl border border-red-500/10">
                 <p className="text-[10px] font-semibold text-red-500 tracking-widest uppercase mb-1">I Owe</p>
                 <h2 className="text-lg font-bold text-white mb-2">{formatIDR(totalIOwe)}</h2>
                 <div className="text-xs text-gray-400 space-y-1">{Object.entries(iOweDict).map(([name, amt]) => (<div key={name} className="flex justify-between"><span>{name}</span> <span className="text-white">{formatIDR(amt)}</span></div>))}</div>
@@ -404,7 +406,7 @@ export default function Home() {
           </div>
 
           <div className="flex gap-2">
-            <input type="text" value={inputText} onChange={(e) => setInputText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && handleAdd()} placeholder="e.g., owe 50k ayam geprek @salwa" className={`flex-1 bg-[#1a1a1a] border rounded-xl px-4 py-3 text-white placeholder-gray-500 focus:outline-none focus:ring-2 transition-all text-sm shadow-lg ${editingId ? 'border-emerald-500/50 focus:ring-emerald-500/50' : 'border-white/10 focus:ring-white/20'}`} />
+            <input type="text" value={inputText} onChange={(e) => setInputText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && handleAdd()} placeholder="e.g., owe 50k ayam geprek @salwa" className={`flex-1 min-w-0 bg-[#1a1a1a] border rounded-xl px-4 py-3 text-white placeholder-gray-500 focus:outline-none focus:ring-2 transition-all text-sm shadow-lg ${editingId ? 'border-emerald-500/50 focus:ring-emerald-500/50' : 'border-white/10 focus:ring-white/20'}`} />
             {editingId && (
               <button onClick={() => {setEditingId(null); setInputText("");}} className="bg-gray-800 text-gray-300 font-semibold px-4 py-3 rounded-xl hover:bg-gray-700 active:scale-95 transition-all text-sm shadow-lg">✕</button>
             )}
