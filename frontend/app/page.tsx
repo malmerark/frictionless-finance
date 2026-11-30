@@ -348,19 +348,35 @@ export default function Home() {
   let actualTotal = 0; let nominalTotal = 0;
   const spentByCategory: Record<string, number> = {};
 
+  // In a shared ledger, who someone is by display name / user id. Personal ledger: no members.
+  const ledgerMembers: any[] = activeLedger?.members || [];
+  const memberByName = (name: string) => ledgerMembers.find((m: any) => (m.display_name || "").toLowerCase() === (name || "").toLowerCase());
+  const memberName = (userId: string) => ledgerMembers.find((m: any) => m.user_id === userId)?.display_name;
+
   tabFilteredTransactions.forEach(t => {
     if ((t.category || "").startsWith("Settle up")) return;
     const dispAmount = toDisplay(t.amount, t.currency);
     const dispSplit = toDisplay(t.split_amount, t.currency);
+    // Whose spending is this, from the viewer's side? In the personal
+    // ledger the viewer is always the payer; in a shared ledger the
+    // payer is t.user_id and the other party is t.owed_by.
+    const me = user?.id;
+    const iAmPayer = !t.user_id || t.user_id === me;
+    const owedMember = t.owed_by ? memberByName(t.owed_by) : undefined;
+    const iAmOwed = !!owedMember && owedMember.user_id === me;
     let actualCost = dispAmount; let nominalCost = dispAmount;
     if (t.is_split) {
       if (t.split_amount > 0) {
-        actualCost = dispAmount - dispSplit; 
-        nominalCost = t.is_settled ? (dispAmount - dispSplit) : dispAmount; 
+        // The owed person owes the payer dispSplit.
+        actualCost = iAmPayer ? (dispAmount - dispSplit) : (iAmOwed ? dispSplit : 0);
+        nominalCost = iAmPayer ? (t.is_settled ? (dispAmount - dispSplit) : dispAmount) : 0;
       } else if (t.split_amount < 0) {
-        actualCost = Math.abs(dispSplit); 
-        nominalCost = t.is_settled ? Math.abs(dispSplit) : 0; 
+        // The payer owes the owed person |dispSplit|.
+        actualCost = iAmPayer ? Math.abs(dispSplit) : 0;
+        nominalCost = iAmPayer ? (t.is_settled ? Math.abs(dispSplit) : 0) : 0;
       }
+    } else if (!iAmPayer) {
+      actualCost = 0; nominalCost = 0;
     }
     actualTotal += actualCost; nominalTotal += nominalCost;
     spentByCategory[t.category] = (spentByCategory[t.category] || 0) + actualCost;
@@ -370,10 +386,33 @@ export default function Home() {
   const iOweDict: { [key: string]: number } = {};
 
   tabFilteredTransactions.forEach(t => {
-    if (t.is_split && t.owed_by && !t.is_settled) {
-      if (t.split_amount > 0) owedToMeDict[t.owed_by] = (owedToMeDict[t.owed_by] || 0) + toDisplay(t.split_amount, t.currency);
-      else if (t.split_amount < 0) iOweDict[t.owed_by] = (iOweDict[t.owed_by] || 0) + Math.abs(toDisplay(t.split_amount, t.currency));
+    if (!t.is_split || !t.owed_by || t.is_settled) return;
+    if ((t.category || "").startsWith("Settle up")) return; // settlements live in the balance card, not here
+    const amt = Math.abs(toDisplay(t.split_amount, t.currency));
+    const payerId = t.user_id;
+    const owedMember = memberByName(t.owed_by);
+    const owedId = owedMember?.user_id;
+    const me = user?.id;
+    // split > 0: the owed person owes the payer. split < 0 ("owe ..."): the payer owes the owed person.
+    const debtorId = t.split_amount > 0 ? owedId : payerId;
+    const creditorId = t.split_amount > 0 ? payerId : owedId;
+    if (!debtorId || !creditorId) {
+      // Direction unclear (personal ledger, or a name that matches no
+      // member): fall back to the old rule, which assumes the viewer paid.
+      if (!payerId || payerId === me) {
+        if (t.split_amount > 0) owedToMeDict[t.owed_by] = (owedToMeDict[t.owed_by] || 0) + amt;
+        else if (t.split_amount < 0) iOweDict[t.owed_by] = (iOweDict[t.owed_by] || 0) + amt;
+      }
+      return;
     }
+    if (me === creditorId) {
+      const debtorName = memberName(debtorId) || t.owed_by;
+      owedToMeDict[debtorName] = (owedToMeDict[debtorName] || 0) + amt;
+    } else if (me === debtorId) {
+      const creditorName = memberName(creditorId) || t.owed_by;
+      iOweDict[creditorName] = (iOweDict[creditorName] || 0) + amt;
+    }
+    // A debt between two other members shows in the balance card, not here.
   });
 
   const totalOwedToMe = Object.values(owedToMeDict).reduce((sum, a) => sum + a, 0);
