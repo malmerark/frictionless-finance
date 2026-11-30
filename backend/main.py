@@ -222,6 +222,20 @@ def categorize(text, desc, categories):
     return "Maintenance ⚙️"
 
 
+def parse_shorthand_amount(num_str: str, has_k: bool) -> int:
+    """Parse a shorthand amount token.
+
+    With a 'k' suffix the part before it is a decimal: '26.5k' -> 26500,
+    '13,25k' -> 13250. Without 'k', dots/commas in groups of three are
+    Indonesian thousands separators: '26.500' -> 26500, '13,250' -> 13250.
+    Anything else falls back to a plain number ('2.5' -> 2, as before).
+    """
+    if has_k:
+        return int(round(float(num_str.replace(",", ".")) * 1000))
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", num_str):
+        return int(num_str.replace(".", "").replace(",", ""))
+    return int(float(num_str.replace(",", ".")))
+
 class TransactionInput(BaseModel):
     text: str
     ledger_id: Optional[str] = None
@@ -269,25 +283,22 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     elif re.search(r'\b(idr|rp)\b', text) or re.search(r'\d\s*(idr|rp)\b', text):
         explicit_currency = "IDR"
 
-    match = re.search(r'(\d+)\s*k?', text)
+    match = re.search(r'(\d+(?:[.,]\d+)?)\s*k?', text)
     if not match:
         raise HTTPException(status_code=400, detail="Could not find an amount.")
 
-    raw_number = int(match.group(1))
-    amount = raw_number * 1000 if 'k' in match.group(0) else raw_number
+    amount = parse_shorthand_amount(match.group(1), 'k' in match.group(0))
 
     owed_by = None
     split_amount = 0
-    person_match = re.search(r'@(\w+)(?:\s+(\d+)\s*k?)?', text)
+    person_match = re.search(r'@(\w+)(?:\s+(\d+(?:[.,]\d+)?)\s*k?)?', text)
 
     if person_match:
         owed_by = person_match.group(1).capitalize()
         if i_owe:
             split_amount = -amount 
         elif person_match.group(2):
-            custom_amount = int(person_match.group(2))
-            full_match_str = person_match.group(0) 
-            split_amount = custom_amount * 1000 if 'k' in full_match_str else custom_amount
+            split_amount = parse_shorthand_amount(person_match.group(2), 'k' in person_match.group(0))
         else:
             split_amount = int(amount / 2)
 
@@ -347,25 +358,22 @@ def update_transaction(transaction_id: str, data: TransactionInput, x_user_id: s
     elif re.search(r'\b(idr|rp)\b', text) or re.search(r'\d\s*(idr|rp)\b', text):
         explicit_currency = "IDR"
 
-    match = re.search(r'(\d+)\s*k?', text)
+    match = re.search(r'(\d+(?:[.,]\d+)?)\s*k?', text)
     if not match:
         raise HTTPException(status_code=400, detail="Could not find an amount.")
 
-    raw_number = int(match.group(1))
-    amount = raw_number * 1000 if 'k' in match.group(0) else raw_number
+    amount = parse_shorthand_amount(match.group(1), 'k' in match.group(0))
 
     owed_by = None
     split_amount = 0
-    person_match = re.search(r'@(\w+)(?:\s+(\d+)\s*k?)?', text)
+    person_match = re.search(r'@(\w+)(?:\s+(\d+(?:[.,]\d+)?)\s*k?)?', text)
 
     if person_match:
         owed_by = person_match.group(1).capitalize()
         if i_owe:
             split_amount = -amount 
         elif person_match.group(2):
-            custom_amount = int(person_match.group(2))
-            full_match_str = person_match.group(0) 
-            split_amount = custom_amount * 1000 if 'k' in full_match_str else custom_amount
+            split_amount = parse_shorthand_amount(person_match.group(2), 'k' in person_match.group(0))
         else:
             split_amount = int(amount / 2)
 
