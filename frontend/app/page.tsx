@@ -351,7 +351,6 @@ export default function Home() {
   // In a shared ledger, who someone is by display name / user id. Personal ledger: no members.
   const ledgerMembers: any[] = activeLedger?.members || [];
   const memberByName = (name: string) => ledgerMembers.find((m: any) => (m.display_name || "").toLowerCase() === (name || "").toLowerCase());
-  const memberName = (userId: string) => ledgerMembers.find((m: any) => m.user_id === userId)?.display_name;
 
   tabFilteredTransactions.forEach(t => {
     if ((t.category || "").startsWith("Settle up")) return;
@@ -406,10 +405,10 @@ export default function Home() {
       return;
     }
     if (me === creditorId) {
-      const debtorName = memberName(debtorId) || t.owed_by;
+      const debtorName = memberName(debtorId);
       owedToMeDict[debtorName] = (owedToMeDict[debtorName] || 0) + amt;
     } else if (me === debtorId) {
-      const creditorName = memberName(creditorId) || t.owed_by;
+      const creditorName = memberName(creditorId);
       iOweDict[creditorName] = (iOweDict[creditorName] || 0) + amt;
     }
     // A debt between two other members shows in the balance card, not here.
