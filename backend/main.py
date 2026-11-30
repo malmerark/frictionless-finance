@@ -175,7 +175,7 @@ def ensure_categories(db, user_id):
         limits = {"Food": row["food_limit"] or 0, "Fuel": row["fuel_limit"] or 0, "Dorm": 0, "Maintenance": row["maint_limit"] or 0}
     for i, (name, icon, keywords, default_limit, is_default) in enumerate(DEFAULT_CATEGORIES):
         cursor.execute(
-            "INSERT INTO categories (id, user_id, name, icon, keywords, budget_limit, is_default, sort_order, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO categories (id, user_id, name, icon, keywords, budget_limit, is_default, sort_order, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (str(uuid.uuid4()), user_id, name, icon, keywords, limits[name], is_default, i, datetime.now().isoformat()),
         )
     db.commit()
@@ -273,7 +273,7 @@ def add_transaction(data: TransactionInput, x_user_id: str = Header(...)):
     cursor.execute(
         """INSERT INTO transactions 
         (id, user_id, amount, description, category, is_split, split_amount, owed_by, created_at, currency) 
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         (transaction_id, x_user_id, amount, desc, category, is_split, split_amount, owed_by, created_at, currency)
     )
     db.commit()
